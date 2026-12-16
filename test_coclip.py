@@ -853,6 +853,59 @@ class TikTokAppModelTests(unittest.TestCase):
         self.assertEqual(s_del, 200)
         self.assertTrue(del_res["deleted"])
 
+    def test_persistent_device_token_survives_session_and_ephemeral_db_reset(self) -> None:
+        s_reg, reg_res, hdrs_reg = dispatch_raw(
+            "POST",
+            "/api/auth/register",
+            json.dumps({
+                "display_name": "Device Saved User",
+                "username": "device.saved",
+                "email": "device.saved@example.com",
+                "password": "DeviceSave99",
+            }).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(s_reg, 201)
+        self.assertTrue(reg_res["authenticated"])
+        dev_tok = reg_res.get("device_token", "")
+        self.assertTrue(dev_tok)
+
+        set_cookies = [line for line in hdrs_reg if line.lower().startswith("set-cookie:")]
+        self.assertTrue(any("coclip_session=" in c and "Max-Age=7776000" in c for c in set_cookies))
+        self.assertTrue(any("coclip_device=" in c and "Max-Age=7776000" in c for c in set_cookies))
+
+        uid = reg_res["user"]["id"]
+        # Simulate Vercel ephemeral DB reset / cold start wiping sessions & newly registered user row
+        with app.get_connection() as conn:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+
+        # Presenting X-CoClip-Device-Token (or coclip_device cookie) seamlessly restores the logged-in user
+        s_me, me_res, me_hdrs = dispatch_raw(
+            "GET",
+            "/api/auth/me",
+            b"",
+            {"X-CoClip-Device-Token": dev_tok},
+        )
+        self.assertEqual(s_me, 200)
+        self.assertTrue(me_res["authenticated"])
+        self.assertEqual(me_res["user"]["username"], "device.saved")
+        self.assertTrue(any(line.lower().startswith("set-cookie:") and "coclip_session=" in line for line in me_hdrs))
+
+        # Explicit logout revokes the device token so it cannot auto-restore afterward
+        s_out, out_res = dispatch(
+            "POST",
+            "/api/auth/logout",
+            b"{}",
+            {"X-CoClip-Device-Token": dev_tok},
+        )
+        self.assertEqual(s_out, 200)
+        self.assertFalse(out_res["authenticated"])
+
+        s_me2, me_res2 = dispatch("GET", "/api/auth/me", b"", {"X-CoClip-Device-Token": dev_tok})
+        self.assertEqual(s_me2, 200)
+        self.assertFalse(me_res2["authenticated"])
+
 
 if __name__ == "__main__":
     unittest.main()

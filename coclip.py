@@ -27,6 +27,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime
+from email.utils import formatdate
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,7 +43,9 @@ DB_PATH = DATA_DIR / "coclip.db"
 
 DEMO_USER_ID = "user_viewer_1"
 SESSION_COOKIE_NAME = "coclip_session"
-SESSION_TTL_SEC = 30 * 86400
+DEVICE_COOKIE_NAME = "coclip_device"
+SESSION_TTL_SEC = 90 * 86400
+DEVICE_TTL_SEC = 90 * 86400
 AUTH_CHALLENGE_TTL_SEC = 300
 MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_SEC = 300
@@ -69,6 +72,57 @@ def b64url_decode(val: str) -> bytes:
 def hash_session_token(token: str) -> str:
     """Hash session tokens with SHA-256 so raw bearer tokens are never stored in SQLite."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _get_device_signing_key() -> bytes:
+    secret = (os.environ.get("COCLIP_SECRET") or "coclip-persistent-device-key-2026-v1").encode("utf-8")
+    return hashlib.sha256(secret).digest()
+
+
+def _password_fingerprint(pw_hash: str) -> str:
+    return hashlib.sha256((pw_hash or "").encode("utf-8")).hexdigest()[:16] if pw_hash else ""
+
+
+def sign_device_token(u: sqlite3.Row) -> str:
+    """Create a 90-day HMAC-SHA256 device token so registered users stay signed in on their device."""
+    now = int(time.time())
+    keys = set(u.keys())
+    payload = {
+        "jti": secrets.token_urlsafe(12),
+        "id": u["id"],
+        "open_id": u["open_id"],
+        "username": u["username"],
+        "display_name": u["display_name"],
+        "email": u["email"] if "email" in keys else "",
+        "avatar_color": u["avatar_color"],
+        "bio": u["bio"] if "bio" in keys else "",
+        "creator_category": u["creator_category"] if "creator_category" in keys else "Video Creator",
+        "pw_fp": _password_fingerprint(u["password_hash"] if "password_hash" in keys else ""),
+        "exp": now + DEVICE_TTL_SEC,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = b64url_encode(raw)
+    sig = hmac.new(_get_device_signing_key(), body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{b64url_encode(sig)}"
+
+
+def verify_device_token(token: str) -> dict[str, Any] | None:
+    """Verify HMAC signature and expiry of a persistent device token."""
+    if not token or "." not in token:
+        return None
+    try:
+        body, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(_get_device_signing_key(), body.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(b64url_decode(sig_b64), expected_sig):
+            return None
+        payload = json.loads(b64url_decode(body).decode("utf-8"))
+        if not isinstance(payload, dict) or not payload.get("id") or not payload.get("username"):
+            return None
+        if int(payload.get("exp", 0)) <= int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
 
 
 def validate_strong_password(password: str) -> str | None:
@@ -439,6 +493,11 @@ def init_db() -> None:
                 transports_json TEXT NOT NULL DEFAULT '["internal"]',
                 created_at INTEGER NOT NULL,
                 last_used_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS revoked_device_tokens (
+                jti TEXT PRIMARY KEY,
+                revoked_at INTEGER NOT NULL
             );
             """
         )
@@ -1464,7 +1523,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             return False
 
-    def get_session_token(self) -> str:
+    def _cookie_value(self, name: str) -> str:
         raw_cookie = self.headers.get("Cookie", "")
         if not raw_cookie:
             return ""
@@ -1473,21 +1532,79 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             cookie.load(raw_cookie)
         except Exception:
             return ""
-        morsel = cookie.get(SESSION_COOKIE_NAME)
+        morsel = cookie.get(name)
         return morsel.value if morsel else ""
+
+    def get_session_token(self) -> str:
+        return self._cookie_value(SESSION_COOKIE_NAME)
+
+    def get_device_token(self) -> str:
+        hdr = (self.headers.get("X-CoClip-Device-Token") or "").strip()
+        return hdr or self._cookie_value(DEVICE_COOKIE_NAME)
+
+    def _restore_user_from_device_token(self, conn: sqlite3.Connection, now: int) -> tuple[str, str]:
+        dev_tok = self.get_device_token()
+        payload = verify_device_token(dev_tok)
+        if not payload:
+            return "", ""
+        jti = str(payload.get("jti") or "")
+        if jti:
+            revoked = conn.execute("SELECT 1 FROM revoked_device_tokens WHERE jti = ?", (jti,)).fetchone()
+            if revoked:
+                return "", ""
+
+        uid = str(payload["id"])
+        u = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        if u:
+            existing_fp = _password_fingerprint(u["password_hash"] if "password_hash" in u.keys() else "")
+            tok_fp = str(payload.get("pw_fp") or "")
+            if existing_fp and tok_fp and existing_fp != tok_fp:
+                return "", ""
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO users (
+                    id, open_id, username, display_name, avatar_color, bio,
+                    follower_count, following_count, oauth_connected, created_at,
+                    email, creator_category, password_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, '')
+                """,
+                (
+                    uid,
+                    str(payload.get("open_id") or f"local_{uuid.uuid4().hex[:10]}"),
+                    str(payload["username"]),
+                    str(payload.get("display_name") or payload["username"]),
+                    str(payload.get("avatar_color") or "#25f4ee"),
+                    str(payload.get("bio") or ""),
+                    now,
+                    str(payload.get("email") or ""),
+                    str(payload.get("creator_category") or "Video Creator"),
+                ),
+            )
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            if not u:
+                return "", ""
+
+        raw_session = self._create_session_row(conn, uid, now)
+        return uid, raw_session
 
     def get_session_user_id(self) -> str:
         token = self.get_session_token()
-        if not token:
-            return ""
-        token_digest = hash_session_token(token)
         now = int(time.time())
         with get_connection() as conn:
-            row = conn.execute(
-                "SELECT user_id FROM sessions WHERE token = ? AND expires_at > ?",
-                (token_digest, now),
-            ).fetchone()
-        return row["user_id"] if row else ""
+            if token:
+                token_digest = hash_session_token(token)
+                row = conn.execute(
+                    "SELECT user_id FROM sessions WHERE token = ? AND expires_at > ?",
+                    (token_digest, now),
+                ).fetchone()
+                if row:
+                    return row["user_id"]
+            uid, new_session = self._restore_user_from_device_token(conn, now)
+            if uid and new_session:
+                self._restored_session_token = new_session
+                return uid
+        return ""
 
     def require_auth_user(self) -> str | None:
         uid = self.get_session_user_id()
@@ -1499,9 +1616,23 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             return None
         return uid
 
-    def _session_cookie_header(self, token: str, max_age: int = SESSION_TTL_SEC) -> tuple[str, str]:
+    def _build_cookie_header(self, name: str, value: str, max_age: int) -> tuple[str, str]:
         sec = "; Secure" if self._is_https_request() else ""
-        return ("Set-Cookie", f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{sec}")
+        exp_ts = 0 if max_age <= 0 else (time.time() + max_age)
+        exp_str = "Thu, 01 Jan 1970 00:00:00 GMT" if max_age <= 0 else formatdate(exp_ts, usegmt=True)
+        return ("Set-Cookie", f"{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}; Expires={exp_str}{sec}")
+
+    def _session_cookie_header(self, token: str, max_age: int = SESSION_TTL_SEC) -> tuple[str, str]:
+        return self._build_cookie_header(SESSION_COOKIE_NAME, token, max_age)
+
+    def _device_cookie_header(self, device_token: str, max_age: int = DEVICE_TTL_SEC) -> tuple[str, str]:
+        return self._build_cookie_header(DEVICE_COOKIE_NAME, device_token, max_age)
+
+    def _auth_cookie_headers(self, session_token: str, device_token: str, max_age: int = SESSION_TTL_SEC) -> list[tuple[str, str]]:
+        return [
+            self._session_cookie_header(session_token, max_age=max_age),
+            self._device_cookie_header(device_token, max_age=max_age),
+        ]
 
     def _create_session_row(self, conn: sqlite3.Connection, user_id: str, now: int) -> str:
         raw_token = secrets.token_urlsafe(32)
@@ -1675,6 +1806,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "Endpoint not found"}, HTTPStatus.NOT_FOUND)
 
     def handle_auth_me(self) -> None:
+        self._restored_session_token = ""
         uid = self.get_session_user_id()
         if not uid:
             self.send_json({"authenticated": False, "user": None})
@@ -1689,7 +1821,15 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         if not u:
             self.send_json({"authenticated": False, "user": None})
             return
-        self.send_json({"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt)})
+        device_token = sign_device_token(u)
+        extra: list[tuple[str, str]] = []
+        restored = getattr(self, "_restored_session_token", "")
+        if restored:
+            extra = self._auth_cookie_headers(restored, device_token)
+        self.send_json(
+            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt), "device_token": device_token},
+            extra_headers=extra,
+        )
 
     def handle_auth_register(self) -> None:
         body = self.read_json_body()
@@ -1741,10 +1881,11 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             raw_token = self._create_session_row(conn, user_id, now)
             u = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
 
+        device_token = sign_device_token(u)
         self.send_json(
-            {"authenticated": True, "user": self._serialize_user_summary(u, 0)},
+            {"authenticated": True, "user": self._serialize_user_summary(u, 0), "device_token": device_token},
             HTTPStatus.CREATED,
-            extra_headers=[self._session_cookie_header(raw_token)],
+            extra_headers=self._auth_cookie_headers(raw_token, device_token),
         )
 
     def handle_auth_login(self) -> None:
@@ -1807,21 +1948,30 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 "SELECT COUNT(*) AS cnt FROM webauthn_credentials WHERE user_id = ?", (u["id"],)
             ).fetchone()["cnt"]
 
+        device_token = sign_device_token(u)
         self.send_json(
-            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt)},
+            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt), "device_token": device_token},
             HTTPStatus.OK,
-            extra_headers=[self._session_cookie_header(raw_token)],
+            extra_headers=self._auth_cookie_headers(raw_token, device_token),
         )
 
     def handle_auth_logout(self) -> None:
         token = self.get_session_token()
-        if token:
-            with get_connection() as conn:
+        dev_tok = self.get_device_token()
+        payload = verify_device_token(dev_tok)
+        now = int(time.time())
+        with get_connection() as conn:
+            if token:
                 conn.execute("DELETE FROM sessions WHERE token = ?", (hash_session_token(token),))
+            if payload and payload.get("jti"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO revoked_device_tokens (jti, revoked_at) VALUES (?, ?)",
+                    (str(payload["jti"]), now),
+                )
         self.send_json(
             {"authenticated": False},
             HTTPStatus.OK,
-            extra_headers=[self._session_cookie_header("", max_age=0)],
+            extra_headers=self._auth_cookie_headers("", "", max_age=0),
         )
 
     def handle_change_password(self) -> None:
@@ -1846,8 +1996,14 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             # Rotate active sessions so any stolen session is invalidated
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             raw_token = self._create_session_row(conn, user_id, now)
+            u_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
 
-        self.send_json({"changed": True}, HTTPStatus.OK, extra_headers=[self._session_cookie_header(raw_token)])
+        device_token = sign_device_token(u_row) if u_row else ""
+        self.send_json(
+            {"changed": True, "device_token": device_token},
+            HTTPStatus.OK,
+            extra_headers=self._auth_cookie_headers(raw_token, device_token),
+        )
 
     def handle_list_passkeys(self) -> None:
         user_id = self.require_auth_user()
@@ -2147,10 +2303,11 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 "SELECT COUNT(*) AS cnt FROM webauthn_credentials WHERE user_id = ?", (u["id"],)
             ).fetchone()["cnt"]
 
+        device_token = sign_device_token(u)
         self.send_json(
-            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt)},
+            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt), "device_token": device_token},
             HTTPStatus.OK,
-            extra_headers=[self._session_cookie_header(raw_token)],
+            extra_headers=self._auth_cookie_headers(raw_token, device_token),
         )
 
     def handle_get_feed(self, query: dict[str, list[str]]) -> None:

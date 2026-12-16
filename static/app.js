@@ -116,14 +116,26 @@ function formatCount(n) {
 }
 
 async function api(url, options = {}) {
-  const { silentAuth = false, ...fetchOptions } = options;
-  const res = await fetch(url, { credentials: "same-origin", ...fetchOptions });
+  const { silentAuth = false, headers: customHeaders = {}, ...fetchOptions } = options;
+  const headers = { ...customHeaders };
+  try {
+    const devTok = localStorage.getItem("coclip_device_token");
+    if (devTok && url !== "/api/auth/login" && url !== "/api/auth/register") {
+      headers["X-CoClip-Device-Token"] = devTok;
+    }
+  } catch (_) {}
+  const res = await fetch(url, { credentials: "same-origin", headers, ...fetchOptions });
   const raw = await res.text();
   let data = {};
   try {
     data = raw ? JSON.parse(raw) : {};
   } catch (_) {
     data = { error: res.ok ? "Invalid server response" : `Server error (${res.status})` };
+  }
+  if (res.ok && data && typeof data.device_token === "string" && data.device_token) {
+    try {
+      localStorage.setItem("coclip_device_token", data.device_token);
+    } catch (_) {}
   }
   if (!res.ok) {
     if (res.status === 401 && data.auth_required && !silentAuth) {
@@ -1583,21 +1595,12 @@ if (els.registerForm) {
         silentAuth: true,
       });
 
-      // Sign out the temporary setup session so user logs in intentionally via the Log In tab
-      await api("/api/auth/logout", { method: "POST", silentAuth: true }).catch(() => {});
-      state.currentUser = null;
-      updateProfileAvatarBadge(null);
-
       els.registerForm.reset();
       if (els.pwStrengthHint) els.pwStrengthHint.textContent = "";
-      const loginIdentEl = document.getElementById("authLoginIdent");
-      if (loginIdentEl) loginIdentEl.value = data.user.username || email;
-      const loginPassEl = document.getElementById("authLoginPass");
-      if (loginPassEl) loginPassEl.value = "";
-
       els.registerStatus.classList.add("success");
-      els.registerStatus.textContent = `Account @${data.user.username} created! Select "Log In" above to sign in.`;
-      showToast(`Account @${data.user.username} created! Please select Log In to sign in.`);
+      els.registerStatus.textContent = `Account @${data.user.username} created & saved on this device!`;
+      showToast(`Account @${data.user.username} saved on your device — auto sign-in active!`);
+      await applyAuthenticatedUser(data.user, { promptBiometrics: true });
     } catch (err) {
       els.registerStatus.classList.remove("success");
       els.registerStatus.textContent = err.message;
@@ -1608,6 +1611,9 @@ if (els.logoutBtn) {
   els.logoutBtn.addEventListener("click", async () => {
     try {
       await api("/api/auth/logout", { method: "POST", silentAuth: true });
+      try {
+        localStorage.removeItem("coclip_device_token");
+      } catch (_) {}
       state.currentUser = null;
       updateProfileAvatarBadge(null);
       showToast("Logged out");
