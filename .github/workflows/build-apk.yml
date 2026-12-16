@@ -1,0 +1,78 @@
+name: Build CoClip Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "static/**"
+      - "coclip.py"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare Capacitor Android wrapper
+        run: |
+          mkdir -p mobile-apk/www
+          cp static/index.html static/icon-192.png static/icon-512.png static/logo.svg mobile-apk/www/
+          python3 -c '
+          import json
+          with open("mobile-apk/package.json", "w") as f:
+              json.dump({"name": "coclip-android", "version": "1.0.0", "private": True}, f, indent=2)
+          with open("mobile-apk/capacitor.config.json", "w") as f:
+              json.dump({
+                  "appId": "app.vercel.coclip",
+                  "appName": "CoClip",
+                  "webDir": "www",
+                  "server": {"url": "https://coclip-dun.vercel.app", "cleartext": False, "androidScheme": "https"},
+                  "android": {"allowMixedContent": False}
+              }, f, indent=2)
+          '
+          cd mobile-apk
+          npm install --no-audit --no-fund @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0
+          npx cap add android
+          for dir in android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi; do
+            if [ -d "$dir" ]; then
+              cp ../static/icon-512.png "$dir/ic_launcher.png"
+              cp ../static/icon-512.png "$dir/ic_launcher_round.png"
+              cp ../static/icon-512.png "$dir/ic_launcher_foreground.png"
+            fi
+          done
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd mobile-apk/android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload CoClip-debug.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoClip-Android-APK
+          path: mobile-apk/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
