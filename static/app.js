@@ -99,6 +99,14 @@ const els = {
   accessContent: document.getElementById("accessContent"),
   webhookEventsList: document.getElementById("webhookEventsList"),
   refreshWebhooksBtn: document.getElementById("refreshWebhooksBtn"),
+  aiFeedbackForm: document.getElementById("aiFeedbackForm"),
+  aiFeedbackCategory: document.getElementById("aiFeedbackCategory"),
+  aiFeedbackMessage: document.getElementById("aiFeedbackMessage"),
+  aiFeedbackStatus: document.getElementById("aiFeedbackStatus"),
+  runAiMonitorBtn: document.getElementById("runAiMonitorBtn"),
+  aiBotStatsBadge: document.getElementById("aiBotStatsBadge"),
+  aiBotFeedbackList: document.getElementById("aiBotFeedbackList"),
+  aiBotUpdatesList: document.getElementById("aiBotUpdatesList"),
   toast: document.getElementById("toast"),
 };
 
@@ -900,12 +908,42 @@ async function togglePremium() {
   await loadFeed();
 }
 
+async function loadAiFeedbackBot() {
+  if (!els.aiBotFeedbackList || !els.aiBotUpdatesList) return;
+  try {
+    const res = await api("/api/ai-bot/feedback", { silentAuth: true });
+    const st = res.stats || {};
+    if (els.aiBotStatsBadge) {
+      els.aiBotStatsBadge.textContent = `${st.resolved || 0}/${st.total || 0} Resolved · ${st.latest_version || "v1.2"}`;
+    }
+    if (!res.feedbacks || res.feedbacks.length === 0) {
+      els.aiBotFeedbackList.innerHTML = `<div class="webhook-event-row">No user feedback submitted yet. Send one above to let the AI Bot triage it!</div>`;
+    } else {
+      els.aiBotFeedbackList.innerHTML = res.feedbacks
+        .slice(0, 6)
+        .map(
+          (fb) =>
+            `<div class="webhook-event-row"><strong>[@${escapeHtml(fb.username || "guest")} · ${escapeHtml(fb.ai_priority)} · ${escapeHtml(fb.status.toUpperCase())}]</strong> ${escapeHtml(fb.message)}<br><span style="color:var(--cyan);">🤖 ${escapeHtml(fb.ai_reply)}</span></div>`
+        )
+        .join("");
+    }
+    els.aiBotUpdatesList.innerHTML = (res.updates || [])
+      .slice(0, 6)
+      .map(
+        (u) =>
+          `<div class="webhook-event-row"><strong>[${escapeHtml(u.version)} · ${escapeHtml(u.source.toUpperCase())}] ${escapeHtml(u.title)}</strong><br>${escapeHtml(u.details)}</div>`
+      )
+      .join("");
+  } catch (_) {}
+}
+
 async function loadMembershipsView() {
   const [data, pollData, devInfo] = await Promise.all([
     api("/api/memberships"),
     api("/api/polls"),
     api("/api/device-info").catch(() => null),
   ]);
+  loadAiFeedbackBot();
   const lanEl = document.getElementById("mobileLanUrl");
   const copyBtn = document.getElementById("copyLanUrlBtn");
   if (lanEl && devInfo) {
@@ -2046,6 +2084,48 @@ els.webhookForm.addEventListener("submit", async (e) => {
 });
 
 els.refreshWebhooksBtn.addEventListener("click", loadAccessGuide);
+
+if (els.aiFeedbackForm) {
+  els.aiFeedbackForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const message = (els.aiFeedbackMessage?.value || "").trim();
+    const category = els.aiFeedbackCategory?.value || "feature";
+    if (message.length < 3) return;
+    if (els.aiFeedbackStatus) els.aiFeedbackStatus.textContent = "🤖 AI Bot analyzing feedback...";
+    try {
+      const res = await api("/api/ai-bot/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message, category }),
+        silentAuth: true,
+      });
+      if (els.aiFeedbackMessage) els.aiFeedbackMessage.value = "";
+      if (els.aiFeedbackStatus) {
+        els.aiFeedbackStatus.classList.add("success");
+        els.aiFeedbackStatus.textContent = res.bot_reply || "Logged by CoClip AI Bot!";
+      }
+      showToast("Feedback triaged by CoClip AI Bot!");
+      await loadAiFeedbackBot();
+    } catch (err) {
+      if (els.aiFeedbackStatus) {
+        els.aiFeedbackStatus.classList.remove("success");
+        els.aiFeedbackStatus.textContent = err.message;
+      }
+    }
+  });
+}
+
+if (els.runAiMonitorBtn) {
+  els.runAiMonitorBtn.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/ai-bot/monitor", { method: "POST", body: "{}", silentAuth: true });
+      showToast(`AI Monitor processed ${res.processed_count || 0} item(s) & updated changelog!`);
+      await loadAiFeedbackBot();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
 
 // Keyboard navigation for vertical feed
 window.addEventListener("keydown", (e) => {

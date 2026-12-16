@@ -271,6 +271,47 @@
             <div id="pollsList" class="access-grid"></div>
           </div>
 
+          <div class="webhook-log-card" id="aiFeedbackBotCard">
+            <div class="webhook-log-header">
+              <h2>🤖 CoClip AI Feedback &amp; Updates Bot</h2>
+              <span id="aiBotStatsBadge" class="member-badge-pill">Monitoring Active</span>
+            </div>
+            <p style="font-size: 13px; color: var(--muted); line-height: 1.5; margin-bottom: 10px;">
+              Submit bugs, feature ideas, or UI feedback — CoClip AI Bot automatically classifies priority, tracks resolutions, and publishes update notes.
+            </p>
+            <form id="aiFeedbackForm" class="modal-form">
+              <div class="form-row">
+                <label>
+                  <span>Category</span>
+                  <select id="aiFeedbackCategory">
+                    <option value="feature">Feature Request</option>
+                    <option value="bug">Bug / Issue</option>
+                    <option value="ui">UI / Theme</option>
+                    <option value="sync">Auto-Sync / Platform</option>
+                    <option value="general">General Feedback</option>
+                  </select>
+                </label>
+                <label style="flex: 2;">
+                  <span>Your Feedback *</span>
+                  <input id="aiFeedbackMessage" type="text" placeholder="Describe feedback or requested app update..." required minlength="3" maxlength="1000" />
+                </label>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <button class="btn-primary" type="submit">Send to AI Bot</button>
+                <button id="runAiMonitorBtn" class="btn-cyan" type="button">Run AI Monitor &amp; Auto-Update</button>
+              </div>
+              <div id="aiFeedbackStatus" class="form-status"></div>
+            </form>
+            <div style="margin-top: 14px;">
+              <h4 style="font-size: 13px; margin-bottom: 6px; color: var(--muted);">Recent Feedback Triage</h4>
+              <div id="aiBotFeedbackList" class="webhook-events-list"></div>
+            </div>
+            <div style="margin-top: 14px;">
+              <h4 style="font-size: 13px; margin-bottom: 6px; color: var(--muted);">AI-Monitored Updates &amp; Changelog</h4>
+              <div id="aiBotUpdatesList" class="webhook-events-list"></div>
+            </div>
+          </div>
+
           <div class="webhook-log-card" id="mobileAccessCard">
             <div class="webhook-log-header">
               <h2>Mobile App (Android &amp; iOS)</h2>

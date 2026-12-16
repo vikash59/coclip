@@ -499,6 +499,30 @@ def init_db() -> None:
                 jti TEXT PRIMARY KEY,
                 revoked_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS feedback_items (
+                id TEXT PRIMARY KEY,
+                user_id TEXT DEFAULT 'guest',
+                username TEXT DEFAULT 'guest',
+                category TEXT NOT NULL DEFAULT 'general',
+                message TEXT NOT NULL,
+                ai_summary TEXT NOT NULL DEFAULT '',
+                ai_priority TEXT NOT NULL DEFAULT 'Medium',
+                ai_reply TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_updates (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                details TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT 'v1.2',
+                source TEXT NOT NULL DEFAULT 'ai-bot',
+                feedback_id TEXT DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
             """
         )
 
@@ -557,6 +581,32 @@ def init_db() -> None:
             conn.execute(
                 "UPDATE users SET password_hash = ?, email = COALESCE(NULLIF(email, ''), 'demo@coclip.app') WHERE id = ?",
                 (hash_password("demo1234"), DEMO_USER_ID),
+            )
+
+        if conn.execute("SELECT COUNT(*) AS cnt FROM app_updates").fetchone()["cnt"] == 0:
+            conn.execute(
+                "INSERT INTO app_updates (id, title, details, version, source, feedback_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "upd_seed_1",
+                    "90-Day Device-Saved Login Active",
+                    "Registered accounts stay signed in on the user's device across reloads and cloud cold starts until Sign Out.",
+                    "v1.2",
+                    "release",
+                    "",
+                    now - 600,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO app_updates (id, title, details, version, source, feedback_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "upd_seed_2",
+                    "YouTube Profile Sound Sync & WebAuthn Ready",
+                    "Automatic creator YouTube sound metadata sync and Face ID / Fingerprint passkey sign-in enabled.",
+                    "v1.1",
+                    "release",
+                    "",
+                    now - 3600,
+                ),
             )
 
 
@@ -1695,6 +1745,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/webhooks":
             self.handle_get_webhooks()
+        elif path == "/api/ai-bot/feedback":
+            self.handle_get_ai_bot_feedback()
         elif path.startswith("/api/videos/") and path.endswith("/comments"):
             video_id = path.split("/")[3]
             self.handle_get_comments(video_id)
@@ -1756,6 +1808,10 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 self.handle_vote_poll(poll_id)
             elif path == "/api/tiktok/webhook":
                 self.handle_webhook_ingest()
+            elif path == "/api/ai-bot/feedback":
+                self.handle_submit_ai_bot_feedback()
+            elif path == "/api/ai-bot/monitor":
+                self.handle_run_ai_bot_monitor()
             elif path.startswith("/api/videos/") and path.endswith("/like"):
                 video_id = path.split("/")[3]
                 self.handle_toggle_like(video_id)
@@ -3413,6 +3469,195 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             ]
 
         self.send_json({"is_following": is_following, "follower_count": count})
+
+    @staticmethod
+    def _analyze_feedback_with_ai_bot(message: str, category: str) -> dict[str, str]:
+        """Classify user feedback and craft an AI triage summary + reply (uses AI Gateway/OpenAI when configured, with deterministic fallback)."""
+        lower = message.lower()
+        priority = "Medium"
+        if any(k in lower for k in ("crash", "error", "broken", "fail", "login", "auth", "security", "bug", "freeze", "payment")):
+            priority = "High"
+        elif any(k in lower for k in ("nice", "love", "color", "font", "thanks", "great")):
+            priority = "Low"
+
+        action_map = {
+            "bug": "Inspect failing flow, add regression test coverage, and ship patch update.",
+            "sync": "Verify external feed/RSS or webhook parser and refresh auto-sync worker.",
+            "ui": "Refine responsive layout spacing and light/dark contrast tokens.",
+            "feature": "Scope feature request for next CoClip sprint and notify requester upon release.",
+            "general": "Review community feedback and log actionable app improvement.",
+        }
+        fallback_summary = f"[{category.upper()} · {priority}] {message[:110].strip()} — {action_map.get(category, action_map['general'])}"
+        fallback_reply = (
+            f"Thanks! CoClip AI Bot logged your {category} feedback with {priority} priority. "
+            "Tap 'Run AI Monitor' anytime to triage queued items into tracked app updates."
+        )
+
+        api_key = (os.environ.get("AI_GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        if api_key:
+            try:
+                endpoint = (
+                    "https://ai-gateway.vercel.sh/v1/chat/completions"
+                    if os.environ.get("AI_GATEWAY_API_KEY")
+                    else "https://api.openai.com/v1/chat/completions"
+                )
+                model = "openai/gpt-4o-mini" if os.environ.get("AI_GATEWAY_API_KEY") else "gpt-4o-mini"
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(
+                        {
+                            "model": model,
+                            "messages": [
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "Return strict JSON with keys priority (High|Medium|Low), summary (<=160 chars), "
+                                        "and reply (<=180 chars) for this CoClip video app feedback."
+                                    ),
+                                },
+                                {"role": "user", "content": f"Category: {category}\nFeedback: {message}"},
+                            ],
+                            "max_tokens": 180,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    content = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+                parsed = json.loads(content)
+                if isinstance(parsed, dict) and parsed.get("summary") and parsed.get("reply"):
+                    return {
+                        "priority": parsed.get("priority", priority) if parsed.get("priority") in {"High", "Medium", "Low"} else priority,
+                        "summary": str(parsed["summary"])[:220],
+                        "reply": str(parsed["reply"])[:260],
+                    }
+            except Exception:
+                pass
+
+        return {"priority": priority, "summary": fallback_summary, "reply": fallback_reply}
+
+    def _collect_ai_bot_payload(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        feedbacks = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM feedback_items ORDER BY created_at DESC LIMIT 30"
+            ).fetchall()
+        ]
+        updates = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM app_updates ORDER BY created_at DESC LIMIT 20"
+            ).fetchall()
+        ]
+        total = conn.execute("SELECT COUNT(*) AS c FROM feedback_items").fetchone()["c"]
+        resolved = conn.execute("SELECT COUNT(*) AS c FROM feedback_items WHERE status = 'resolved'").fetchone()["c"]
+        pending = total - resolved
+        high_cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM feedback_items WHERE ai_priority = 'High' AND status != 'resolved'"
+        ).fetchone()["c"]
+        latest_ver = updates[0]["version"] if updates else "v1.2"
+        return {
+            "feedbacks": feedbacks,
+            "updates": updates,
+            "stats": {
+                "total": total,
+                "resolved": resolved,
+                "pending": pending,
+                "high_priority": high_cnt,
+                "latest_version": latest_ver,
+            },
+        }
+
+    def handle_get_ai_bot_feedback(self) -> None:
+        with get_connection() as conn:
+            payload = self._collect_ai_bot_payload(conn)
+        self.send_json(payload)
+
+    def handle_submit_ai_bot_feedback(self) -> None:
+        body = self.read_json_body()
+        message = (body.get("message") or "").strip()
+        category = (body.get("category") or "general").strip().lower()
+        if category not in {"bug", "feature", "ui", "sync", "general"}:
+            category = "general"
+        if len(message) < 3 or len(message) > 1000:
+            self.send_json({"error": "Feedback message must be between 3 and 1000 characters"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        uid = self.get_session_user_id() or "guest"
+        now = int(time.time())
+        analysis = self._analyze_feedback_with_ai_bot(message, category)
+        fb_id = f"fb_{uuid.uuid4().hex[:8]}"
+        upd_id = f"upd_{uuid.uuid4().hex[:8]}"
+
+        with get_connection() as conn:
+            username = "guest"
+            if uid != "guest":
+                urow = conn.execute("SELECT username FROM users WHERE id = ?", (uid,)).fetchone()
+                if urow:
+                    username = urow["username"]
+            conn.execute(
+                """
+                INSERT INTO feedback_items (
+                    id, user_id, username, category, message, ai_summary,
+                    ai_priority, ai_reply, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (fb_id, uid, username, category, message, analysis["summary"], analysis["priority"], analysis["reply"], now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO app_updates (id, title, details, version, source, feedback_id, created_at)
+                VALUES (?, ?, ?, ?, 'ai-bot', ?, ?)
+                """,
+                (
+                    upd_id,
+                    f"AI Bot Triaged {category.upper()} ({analysis['priority']})",
+                    analysis["summary"],
+                    "v1.2-monitor",
+                    fb_id,
+                    now,
+                ),
+            )
+            payload = self._collect_ai_bot_payload(conn)
+
+        self.send_json(
+            {
+                "feedback": payload["feedbacks"][0],
+                "bot_reply": analysis["reply"],
+                "stats": payload["stats"],
+            },
+            HTTPStatus.CREATED,
+        )
+
+    def handle_run_ai_bot_monitor(self) -> None:
+        now = int(time.time())
+        with get_connection() as conn:
+            pending_rows = conn.execute(
+                "SELECT * FROM feedback_items WHERE status != 'resolved' ORDER BY created_at ASC"
+            ).fetchall()
+            processed = 0
+            for row in pending_rows:
+                conn.execute(
+                    "UPDATE feedback_items SET status = 'resolved', updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO app_updates (id, title, details, version, source, feedback_id, created_at)
+                    VALUES (?, ?, ?, ?, 'ai-bot', ?, ?)
+                    """,
+                    (
+                        f"upd_{uuid.uuid4().hex[:8]}",
+                        f"Auto-Updated ({row['category'].upper()} · {row['ai_priority']})",
+                        f"AI Bot resolved @{row['username']}: {row['ai_summary']}",
+                        "v1.3",
+                        row["id"],
+                        now,
+                    ),
+                )
+                processed += 1
+            payload = self._collect_ai_bot_payload(conn)
+        self.send_json({"processed_count": processed, **payload})
 
     def _fetch_video_row(self, conn: sqlite3.Connection, video_id: str, viewer_id: str = "") -> sqlite3.Row:
         return conn.execute(

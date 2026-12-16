@@ -906,6 +906,27 @@ class TikTokAppModelTests(unittest.TestCase):
         self.assertEqual(s_me2, 200)
         self.assertFalse(me_res2["authenticated"])
 
+    def test_ai_feedback_and_updates_monitor_bot(self) -> None:
+        s_fb, fb_res = self.client_call(
+            "POST",
+            "/api/ai-bot/feedback",
+            json.dumps({
+                "category": "bug",
+                "message": "Video sound sync error when switching tabs rapidly",
+            }).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(s_fb, 201)
+        self.assertEqual(fb_res["feedback"]["ai_priority"], "High")
+        self.assertEqual(fb_res["feedback"]["status"], "queued")
+        self.assertIn("High", fb_res["bot_reply"])
+
+        s_mon, mon_res = self.client_call("POST", "/api/ai-bot/monitor", b"{}")
+        self.assertEqual(s_mon, 200)
+        self.assertEqual(mon_res["processed_count"], 1)
+        self.assertEqual(mon_res["stats"]["resolved"], 1)
+        self.assertTrue(any(u["version"] == "v1.3" for u in mon_res["updates"]))
+
 
 if __name__ == "__main__":
     unittest.main()
