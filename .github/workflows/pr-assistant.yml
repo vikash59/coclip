@@ -1,0 +1,73 @@
+name: PR Assistant & Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  models: read
+
+jobs:
+  test-and-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run CoClip Unit Tests
+        run: python -m unittest discover -v
+
+      - name: Post AI PR Suggestions
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, urllib.request
+
+          diff = subprocess.check_output(
+              ["git", "diff", f"origin/{os.environ['BASE_REF']}...HEAD"],
+              text=True,
+              errors="ignore",
+          )[:12000]
+          files = subprocess.check_output(
+              ["git", "diff", "--name-only", f"origin/{os.environ['BASE_REF']}...HEAD"],
+              text=True,
+          ).strip()
+
+          summary = f"### CoClip PR Assistant\n- Unit tests: **passed** (`python -m unittest discover -v`)\n- Changed files:\n```\n{files or '(none)'}\n```"
+          try:
+              req = urllib.request.Request(
+                  "https://models.github.ai/inference/chat/completions",
+                  data=json.dumps({
+                      "model": "openai/gpt-4o-mini",
+                      "messages": [
+                          {"role": "system", "content": "Review this PR concisely: highlight bugs, security issues, and 2-3 actionable code suggestions."},
+                          {"role": "user", "content": diff or "No diff"},
+                      ],
+                      "max_tokens": 500,
+                  }).encode("utf-8"),
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                  ai_reply = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+              body = f"{summary}\n\n#### AI Review & Suggestions\n{ai_reply}"
+          except Exception as exc:
+              body = f"{summary}\n\n_(AI review skipped: {exc})_"
+
+          subprocess.run(["gh", "pr", "comment", os.environ["PR_NUM"], "--body", body], check=False)
+          PY
