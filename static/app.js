@@ -100,6 +100,7 @@ const els = {
   webhookEventsList: document.getElementById("webhookEventsList"),
   refreshWebhooksBtn: document.getElementById("refreshWebhooksBtn"),
   openAiBotBtn: document.getElementById("openAiBotBtn"),
+  openFollowingFeedBtn: document.getElementById("openFollowingFeedBtn"),
   aiFeedbackBotCard: document.getElementById("aiFeedbackBotCard"),
   upFileInput: document.getElementById("upFile"),
   upPreviewWrap: document.getElementById("upPreviewWrap"),
@@ -1778,6 +1779,38 @@ els.searchInput.addEventListener("input", () => {
   }, 220);
 });
 
+els.searchInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    state.search = els.searchInput.value.trim();
+    document.querySelectorAll(".nav-btn[data-view]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === "feed");
+    });
+    state.view = "feed";
+    els.feedView.classList.remove("hidden");
+    els.accessView.classList.add("hidden");
+    els.settingsView.classList.add("hidden");
+    if (els.profileView) els.profileView.classList.add("hidden");
+    loadFeed();
+  }
+});
+
+if (els.openFollowingFeedBtn) {
+  els.openFollowingFeedBtn.addEventListener("click", async () => {
+    document.querySelectorAll(".nav-btn[data-view]").forEach((b) => b.classList.remove("active"));
+    state.view = "feed";
+    state.tab = "following";
+    state.platform = "all";
+    els.feedView.classList.remove("hidden");
+    els.accessView.classList.add("hidden");
+    els.settingsView.classList.add("hidden");
+    if (els.profileView) els.profileView.classList.add("hidden");
+    els.feedTitle.textContent = "Following";
+    await loadFeed();
+    showToast("Showing videos from creators you follow");
+  });
+}
+
 els.closeDrawerBtn.addEventListener("click", () => {
   els.commentDrawer.classList.add("hidden");
   state.activeCommentVideoId = null;
@@ -1803,30 +1836,11 @@ els.commentForm.addEventListener("submit", async (e) => {
   }
 });
 
-// Links Popover toggle & Platform filter pills
+// Links moved cleanly into Settings (#settingsLinksCard); keep no-op helper for shared callers
 function closeLinksPopover() {
   if (els.linksPopover) els.linksPopover.classList.add("hidden");
   if (els.linksToggleBtn) els.linksToggleBtn.setAttribute("aria-expanded", "false");
 }
-
-if (els.linksToggleBtn && els.linksPopover) {
-  els.linksToggleBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const isHidden = els.linksPopover.classList.toggle("hidden");
-    els.linksToggleBtn.setAttribute("aria-expanded", String(!isHidden));
-  });
-}
-
-if (els.closeLinksBtn) {
-  els.closeLinksBtn.addEventListener("click", closeLinksPopover);
-}
-
-document.addEventListener("click", (e) => {
-  if (!els.linksPopover || els.linksPopover.classList.contains("hidden")) return;
-  if (!els.linksPopover.contains(e.target) && e.target !== els.linksToggleBtn && !els.linksToggleBtn.contains(e.target)) {
-    closeLinksPopover();
-  }
-});
 
 document.querySelectorAll("#platformPills .pill-btn").forEach((pill) => {
   pill.addEventListener("click", async () => {
