@@ -43,6 +43,10 @@
           <span class="nav-icon">🔑</span>
           <span>Guide</span>
         </button>
+        <button class="nav-btn" id="openAiBotBtn" type="button" title="CoClip AI Feedback &amp; Updates Bot" aria-label="AI Bot">
+          <span class="nav-icon">🤖</span>
+          <span>AI Bot</span>
+        </button>
         <button class="nav-btn" data-view="settings" title="Settings" aria-label="Settings">
           <span class="nav-icon">⚙️</span>
           <span>Settings</span>
@@ -212,27 +216,41 @@
             </div>
           </div>
 
-          <div class="access-header" style="margin-top: 8px;">
-            <h2 style="font-size: 20px;">Memberships, Premium &amp; Fan Perks</h2>
-            <p>
-              Manage <strong>CoClip Premium</strong> (ad-free feed &amp; offline downloads) and creator channel
-              memberships for loyalty badges, custom comment emojis, members-only polls, and exclusive reels.
-            </p>
-          </div>
-
-          <div id="premiumHeroCard" class="access-card premium-hero-card"></div>
-
-          <div id="activeMembershipsBox" class="webhook-log-card">
-            <div class="webhook-log-header">
-              <h2>Your Active Creator Memberships</h2>
+          <div class="webhook-log-card" id="membershipsUnifiedCard">
+            <div class="webhook-log-header" style="flex-wrap:wrap;gap:8px;">
+              <div>
+                <h2 style="font-size: 18px;">👑 Memberships, Premium &amp; Fan Perks</h2>
+                <p style="font-size: 12px; color: var(--muted); margin-top: 2px;">
+                  Unified hub for CoClip Premium, active memberships, creator tiers, and community fan polls.
+                </p>
+              </div>
               <span id="membershipSummaryBadge" class="member-badge-pill">0 Active</span>
             </div>
-            <div id="activeMembershipsList" class="membership-active-grid"></div>
-          </div>
 
-          <div>
-            <h2 style="font-size: 17px; margin-bottom: 12px;">Creator Channel Memberships (Join for Perks)</h2>
-            <div id="membershipPlansGrid" class="access-grid"></div>
+            <div class="modal-tabs" id="perksSubTabs" style="margin: 10px 0 12px;">
+              <button class="modal-tab active" data-perk-tab="premium" type="button">⚡ CoClip Premium</button>
+              <button class="modal-tab" data-perk-tab="active" type="button">My Memberships</button>
+              <button class="modal-tab" data-perk-tab="plans" type="button">Join Creators</button>
+              <button class="modal-tab" data-perk-tab="polls" type="button">Fan Polls</button>
+            </div>
+
+            <div data-perk-pane="premium">
+              <div id="premiumHeroCard" class="access-card premium-hero-card"></div>
+            </div>
+
+            <div data-perk-pane="active" class="hidden">
+              <div id="activeMembershipsBox">
+                <div id="activeMembershipsList" class="membership-active-grid"></div>
+              </div>
+            </div>
+
+            <div data-perk-pane="plans" class="hidden">
+              <div id="membershipPlansGrid" class="access-grid"></div>
+            </div>
+
+            <div data-perk-pane="polls" class="hidden">
+              <div id="pollsList" class="access-grid"></div>
+            </div>
           </div>
 
           <div class="access-card" id="profileSecurityCard">
@@ -261,14 +279,6 @@
               <div id="changePwStatus" class="form-status"></div>
               <button class="btn-secondary" type="submit">Update Password</button>
             </form>
-          </div>
-
-          <div class="webhook-log-card">
-            <div class="webhook-log-header">
-              <h2>Creator Community Polls</h2>
-              <span style="font-size: 12px; color: var(--muted);">Members-only &amp; public polls</span>
-            </div>
-            <div id="pollsList" class="access-grid"></div>
           </div>
 
           <div class="webhook-log-card" id="aiFeedbackBotCard">
@@ -522,7 +532,7 @@
           </label>
           <label>
             <span>Music / Sound</span>
-            <input id="upMusic" type="text" value="Original Sound - @you_demo" />
+            <input id="upMusic" type="text" placeholder="Original Sound - @yourhandle" />
           </label>
         </div>
         <label>
@@ -534,9 +544,12 @@
           </select>
         </label>
         <label>
-          <span>Video File (.mp4 / .webm) — optional (leave empty for animated demo reel)</span>
+          <span>Video File (.mp4 / .webm / .mov) — optional (leave empty for animated demo reel)</span>
           <input id="upFile" type="file" accept=".mp4,.webm,.mov,.m4v,video/*" />
         </label>
+        <div id="upPreviewWrap" class="hidden" style="border-radius:10px;overflow:hidden;border:1px solid var(--border);background:#000;">
+          <video id="upPreviewVideo" controls muted playsinline style="width:100%;max-height:180px;display:block;"></video>
+        </div>
         <div id="uploadStatus" class="form-status"></div>
         <button class="btn-primary full-width" type="submit">Publish to Feed</button>
       </form>

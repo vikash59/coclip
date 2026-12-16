@@ -99,6 +99,12 @@ const els = {
   accessContent: document.getElementById("accessContent"),
   webhookEventsList: document.getElementById("webhookEventsList"),
   refreshWebhooksBtn: document.getElementById("refreshWebhooksBtn"),
+  openAiBotBtn: document.getElementById("openAiBotBtn"),
+  aiFeedbackBotCard: document.getElementById("aiFeedbackBotCard"),
+  upFileInput: document.getElementById("upFile"),
+  upPreviewWrap: document.getElementById("upPreviewWrap"),
+  upPreviewVideo: document.getElementById("upPreviewVideo"),
+  upMusicInput: document.getElementById("upMusic"),
   aiFeedbackForm: document.getElementById("aiFeedbackForm"),
   aiFeedbackCategory: document.getElementById("aiFeedbackCategory"),
   aiFeedbackMessage: document.getElementById("aiFeedbackMessage"),
@@ -1917,15 +1923,85 @@ async function syncAllChannels(silent = false) {
 
 els.syncNowBtn.addEventListener("click", () => syncAllChannels(false));
 
+// Front-page AI Bot button opens Settings focused straight on CoClip AI Feedback & Updates Bot
+if (els.openAiBotBtn) {
+  els.openAiBotBtn.addEventListener("click", async () => {
+    document.querySelectorAll(".nav-btn[data-view]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === "settings");
+    });
+    state.view = "settings";
+    els.feedView.classList.add("hidden");
+    els.accessView.classList.add("hidden");
+    els.profileView?.classList.add("hidden");
+    els.settingsView.classList.remove("hidden");
+    els.commentDrawer.classList.add("hidden");
+    closeLinksPopover();
+    await loadMembershipsView();
+    if (els.aiFeedbackBotCard) {
+      els.aiFeedbackBotCard.scrollIntoView({ behavior: "smooth", block: "center" });
+      els.aiFeedbackBotCard.style.boxShadow = "0 0 0 2px var(--cyan)";
+      setTimeout(() => {
+        if (els.aiFeedbackBotCard) els.aiFeedbackBotCard.style.boxShadow = "";
+      }, 1600);
+    }
+    els.aiFeedbackMessage?.focus();
+  });
+}
+
+// Merged Memberships, Premium & Fan Perks internal tabs
+document.querySelectorAll("#perksSubTabs .modal-tab[data-perk-tab]").forEach((tabBtn) => {
+  tabBtn.addEventListener("click", () => {
+    const target = tabBtn.dataset.perkTab;
+    document.querySelectorAll("#perksSubTabs .modal-tab[data-perk-tab]").forEach((b) => {
+      b.classList.toggle("active", b === tabBtn);
+    });
+    document.querySelectorAll("#membershipsUnifiedCard [data-perk-pane]").forEach((pane) => {
+      pane.classList.toggle("hidden", pane.dataset.perkPane !== target);
+    });
+  });
+});
+
 // Modal controls
 els.openUploadBtn.addEventListener("click", () => {
+  if (!state.currentUser) {
+    openAuthModal("login");
+    showToast("Please sign in or create an account to upload or sync videos.");
+    return;
+  }
   els.uploadStatus.textContent = "";
   els.embedStatus.textContent = "";
   els.channelStatus.textContent = "";
   els.webhookStatus.textContent = "";
+  if (els.upMusicInput && (!els.upMusicInput.value || els.upMusicInput.value.includes("@you_demo"))) {
+    els.upMusicInput.value = `Original Sound - @${state.currentUser.username}`;
+  }
+  if (els.upFileInput) els.upFileInput.value = "";
+  if (els.upPreviewWrap) els.upPreviewWrap.classList.add("hidden");
+  if (els.upPreviewVideo) els.upPreviewVideo.removeAttribute("src");
   loadChannelsList().catch(() => {});
   els.uploadModal.classList.remove("hidden");
 });
+
+if (els.upFileInput) {
+  els.upFileInput.addEventListener("change", () => {
+    const file = els.upFileInput.files && els.upFileInput.files[0];
+    if (!file) {
+      els.upPreviewWrap?.classList.add("hidden");
+      els.upPreviewVideo?.removeAttribute("src");
+      return;
+    }
+    const isVercelHost = location.hostname.endsWith(".vercel.app");
+    if (isVercelHost && file.size > 4.2 * 1024 * 1024) {
+      els.uploadStatus.textContent = "Note: Hosted Vercel uploads support up to ~4 MB. For larger clips, paste a YouTube/Social URL in the next tab.";
+    } else {
+      els.uploadStatus.textContent = `Selected: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)`;
+    }
+    if (els.upPreviewVideo && els.upPreviewWrap) {
+      els.upPreviewVideo.src = URL.createObjectURL(file);
+      els.upPreviewWrap.classList.remove("hidden");
+    }
+  });
+}
 
 els.closeModalBtn.addEventListener("click", () => {
   els.uploadModal.classList.add("hidden");
