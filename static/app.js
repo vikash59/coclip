@@ -4,6 +4,8 @@ const state = {
   view: "feed",
   search: "",
   premiumActive: false,
+  soundMuted: true,
+  currentUser: null,
   videos: [],
   creators: [],
   channels: [],
@@ -19,6 +21,44 @@ const els = {
   pollsList: document.getElementById("pollsList"),
   accessView: document.getElementById("accessView"),
   settingsView: document.getElementById("settingsView"),
+  profileView: document.getElementById("profileView"),
+  profileAuthPrompt: document.getElementById("profileAuthPrompt"),
+  profileSignedInBody: document.getElementById("profileSignedInBody"),
+  openAuthFromProfileBtn: document.getElementById("openAuthFromProfileBtn"),
+  openRegisterFromProfileBtn: document.getElementById("openRegisterFromProfileBtn"),
+  profileBiometricBtn: document.getElementById("profileBiometricBtn"),
+  profileDemoLoginBtn: document.getElementById("profileDemoLoginBtn"),
+  logoutBtn: document.getElementById("logoutBtn"),
+  navProfileAvatar: document.getElementById("navProfileAvatar"),
+  profileHeaderCard: document.getElementById("profileHeaderCard"),
+  profileForm: document.getElementById("profileForm"),
+  profileStatus: document.getElementById("profileStatus"),
+  profYoutubeChannel: document.getElementById("profYoutubeChannel"),
+  syncProfileYtBtn: document.getElementById("syncProfileYtBtn"),
+  biometricSupportNote: document.getElementById("biometricSupportNote"),
+  passkeyDeviceLabel: document.getElementById("passkeyDeviceLabel"),
+  enrollPasskeyBtn: document.getElementById("enrollPasskeyBtn"),
+  passkeyStatus: document.getElementById("passkeyStatus"),
+  passkeysList: document.getElementById("passkeysList"),
+  changePasswordForm: document.getElementById("changePasswordForm"),
+  changePwStatus: document.getElementById("changePwStatus"),
+  myVideosGrid: document.getElementById("myVideosGrid"),
+  myVideosCountBadge: document.getElementById("myVideosCountBadge"),
+  authModal: document.getElementById("authModal"),
+  closeAuthModalBtn: document.getElementById("closeAuthModalBtn"),
+  loginForm: document.getElementById("loginForm"),
+  registerForm: document.getElementById("registerForm"),
+  loginStatus: document.getElementById("loginStatus"),
+  registerStatus: document.getElementById("registerStatus"),
+  pwStrengthHint: document.getElementById("pwStrengthHint"),
+  biometricLoginBtn: document.getElementById("biometricLoginBtn"),
+  switchToRegisterBtn: document.getElementById("switchToRegisterBtn"),
+  demoLoginBtn: document.getElementById("demoLoginBtn"),
+  biometricPromptModal: document.getElementById("biometricPromptModal"),
+  closeBiometricPromptBtn: document.getElementById("closeBiometricPromptBtn"),
+  acceptBiometricPromptBtn: document.getElementById("acceptBiometricPromptBtn"),
+  denyBiometricPromptBtn: document.getElementById("denyBiometricPromptBtn"),
+  biometricPromptStatus: document.getElementById("biometricPromptStatus"),
   activeMembershipsList: document.getElementById("activeMembershipsList"),
   membershipSummaryBadge: document.getElementById("membershipSummaryBadge"),
   membershipPlansGrid: document.getElementById("membershipPlansGrid"),
@@ -76,9 +116,24 @@ function formatCount(n) {
 }
 
 async function api(url, options = {}) {
-  const res = await fetch(url, options);
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || "Request failed");
+  const { silentAuth = false, ...fetchOptions } = options;
+  const res = await fetch(url, { credentials: "same-origin", ...fetchOptions });
+  const raw = await res.text();
+  let data = {};
+  try {
+    data = raw ? JSON.parse(raw) : {};
+  } catch (_) {
+    data = { error: res.ok ? "Invalid server response" : `Server error (${res.status})` };
+  }
+  if (!res.ok) {
+    if (res.status === 401 && data.auth_required && !silentAuth) {
+      openAuthModal("login");
+    }
+    const err = new Error(data.error || "Request failed");
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
   return data;
 }
 
@@ -103,6 +158,70 @@ function sendFeedSignal(videoId, watchSec, event) {
   }).catch(() => {});
 }
 
+function sendYouTubeCommand(iframe, func) {
+  if (!iframe || !iframe.contentWindow) return;
+  iframe.contentWindow.postMessage(JSON.stringify({ event: "command", func, args: [] }), "*");
+}
+
+function buildYouTubeEmbedSrc(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname.includes("youtube.com") || u.hostname.includes("youtube-nocookie.com")) {
+      u.searchParams.set("enablejsapi", "1");
+      u.searchParams.set("playsinline", "1");
+      u.searchParams.set("mute", state.soundMuted ? "1" : "0");
+      return u.toString();
+    }
+  } catch (_) {}
+  return url;
+}
+
+function syncCardMediaAudio(card, isActive) {
+  if (!card) return;
+  const vid = card.querySelector("video");
+  if (vid) {
+    vid.muted = state.soundMuted;
+    if (isActive) {
+      vid.play().catch(() => {});
+      card.querySelector(".phone-frame")?.classList.remove("paused");
+    } else {
+      vid.pause();
+    }
+  }
+  const ytFrame = card.querySelector('iframe[data-yt-iframe="1"]');
+  if (ytFrame) {
+    if (isActive) {
+      sendYouTubeCommand(ytFrame, state.soundMuted ? "mute" : "unMute");
+      sendYouTubeCommand(ytFrame, "playVideo");
+    } else {
+      sendYouTubeCommand(ytFrame, "pauseVideo");
+    }
+  }
+}
+
+function updateSoundButtonsUI() {
+  document.querySelectorAll(".sound-toggle-chip").forEach((btn) => {
+    btn.textContent = state.soundMuted ? "🔇" : "🔊";
+    btn.title = state.soundMuted ? "Unmute sound" : "Mute sound";
+    btn.setAttribute("aria-label", btn.title);
+  });
+}
+
+function toggleGlobalSound(activeCard) {
+  state.soundMuted = !state.soundMuted;
+  updateSoundButtonsUI();
+  document.querySelectorAll(".video-card-wrap").forEach((card) => {
+    const vid = card.querySelector("video");
+    if (vid) vid.muted = state.soundMuted;
+    const ytFrame = card.querySelector('iframe[data-yt-iframe="1"]');
+    if (ytFrame) {
+      sendYouTubeCommand(ytFrame, state.soundMuted ? "mute" : "unMute");
+    }
+  });
+  if (activeCard) syncCardMediaAudio(activeCard, true);
+  showToast(state.soundMuted ? "Sound muted" : "Sound unmuted");
+}
+
 function observeFeedCards() {
   if (!("IntersectionObserver" in window)) return;
   state.watchObserver = new IntersectionObserver(
@@ -115,6 +234,7 @@ function observeFeedCards() {
           if (!activeWatchStart.has(videoId)) {
             activeWatchStart.set(videoId, now);
           }
+          syncCardMediaAudio(entry.target, true);
         } else if (!entry.isIntersecting || entry.intersectionRatio < 0.25) {
           const started = activeWatchStart.get(videoId);
           if (started !== undefined) {
@@ -123,6 +243,7 @@ function observeFeedCards() {
             const evt = watchSec < 2.0 ? "skip" : watchSec >= 5.0 ? "complete" : "view";
             sendFeedSignal(videoId, Number(watchSec.toFixed(2)), evt);
           }
+          syncCardMediaAudio(entry.target, false);
         }
       }
     },
@@ -336,7 +457,10 @@ function renderFeed(videosToRender = state.videos, append = false) {
       });
     } else if (video.source_type === "embed" && video.embed_link) {
       const iframe = document.createElement("iframe");
-      iframe.src = video.embed_link;
+      iframe.src = buildYouTubeEmbedSrc(video.embed_link);
+      if (video.platform === "youtube") {
+        iframe.dataset.ytIframe = "1";
+      }
       iframe.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture";
       iframe.allowFullscreen = true;
       iframe.loading = "lazy";
@@ -366,13 +490,17 @@ function renderFeed(videosToRender = state.videos, append = false) {
       !video.locked && video.source_type === "embed" && video.share_url
         ? `<a class="open-external-chip" href="${escapeHtml(video.share_url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
         : "";
-    const isSelf = video.creator.id === "user_viewer_1";
+    const soundBtnHtml = !video.locked
+      ? `<button class="sound-toggle-chip" type="button" title="${state.soundMuted ? "Unmute sound" : "Mute sound"}" aria-label="${state.soundMuted ? "Unmute sound" : "Mute sound"}">${state.soundMuted ? "🔇" : "🔊"}</button>`
+      : "";
+    const isSelf = Boolean(state.currentUser && video.creator.id === state.currentUser.id);
     const isMember = video.creator.member_tier && video.creator.member_tier !== "free";
     frame.insertAdjacentHTML(
       "beforeend",
       `
       <span class="${chipClass}" title="${escapeHtml(chipTitle)}">${chipContent}</span>
       ${externalLinkHtml}
+      ${soundBtnHtml}
       <div class="play-indicator">▶</div>
       <div class="video-overlay">
         <div class="yt-creator-row">
@@ -432,8 +560,10 @@ function renderFeed(videosToRender = state.videos, append = false) {
     const rail = document.createElement("div");
     rail.className = "action-rail";
     rail.innerHTML = `
-      <button class="rail-btn ${video.is_liked ? "liked" : ""}" data-action="like" title="Like">
-        <span class="rail-circle">👍</span>
+      <button class="rail-btn rail-btn-like ${video.is_liked ? "liked" : ""}" data-action="like" title="Like" aria-label="Like">
+        <svg class="like-heart-svg" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+        </svg>
         <span class="rail-count">${formatCount(video.like_count)}</span>
       </button>
       <button class="rail-btn" data-action="comment" title="Comments">
@@ -458,10 +588,34 @@ function renderFeed(videosToRender = state.videos, append = false) {
       </div>
     `;
 
+    frame.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      if (!video.is_liked) {
+        toggleLike(video.id);
+      }
+      const burst = document.createElement("div");
+      burst.className = "dbl-like-burst";
+      burst.textContent = "♥";
+      frame.appendChild(burst);
+      setTimeout(() => burst.remove(), 550);
+    });
+
     rail.querySelector('[data-action="like"]').addEventListener("click", () => toggleLike(video.id));
     rail.querySelector('[data-action="comment"]').addEventListener("click", () => openComments(video));
     rail.querySelector('[data-action="share"]').addEventListener("click", () => shareVideo(video.id));
     rail.querySelector('[data-action="download"]').addEventListener("click", () => handleDownloadPerk(video));
+    const soundBtn = frame.querySelector(".sound-toggle-chip");
+    if (soundBtn) {
+      soundBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleGlobalSound(wrap);
+      });
+    }
+    const soundTile = rail.querySelector(".yt-sound-tile");
+    if (soundTile) {
+      soundTile.style.cursor = "pointer";
+      soundTile.addEventListener("click", () => toggleGlobalSound(wrap));
+    }
 
     wrap.appendChild(frame);
     wrap.appendChild(rail);
@@ -873,6 +1027,659 @@ async function loadMembershipsView() {
   }
 }
 
+let selectedAvatarColor = "#25f4ee";
+
+const DEFAULT_AVATAR_SVG = `<svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12Zm0 2c-4.42 0-8 2.24-8 5v1h16v-1c0-2.76-3.58-5-8-5Z" fill="currentColor" /></svg>`;
+
+function updateProfileAvatarBadge(profile) {
+  if (!els.navProfileAvatar) return;
+  if (!profile) {
+    els.navProfileAvatar.style.background = "";
+    els.navProfileAvatar.innerHTML = DEFAULT_AVATAR_SVG;
+    return;
+  }
+  els.navProfileAvatar.style.background = profile.avatar_color || "#25f4ee";
+  els.navProfileAvatar.textContent = (profile.display_name || "U")[0].toUpperCase();
+}
+
+function switchAuthTab(tab) {
+  document.querySelectorAll("#authModal .modal-tab[data-auth-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.authTab === tab);
+  });
+  if (els.loginForm) els.loginForm.classList.toggle("hidden", tab !== "login");
+  if (els.registerForm) els.registerForm.classList.toggle("hidden", tab !== "register");
+  if (els.loginStatus) {
+    els.loginStatus.textContent = "";
+    els.loginStatus.classList.remove("success");
+  }
+  if (els.registerStatus) {
+    els.registerStatus.textContent = "";
+    els.registerStatus.classList.remove("success");
+  }
+}
+
+function syncBiometricLoginVisibility() {
+  const enrolled = localStorage.getItem("coclip_bio_enrolled") === "1";
+  if (els.biometricLoginBtn) {
+    els.biometricLoginBtn.classList.toggle("hidden", !enrolled);
+  }
+  if (els.profileBiometricBtn) {
+    els.profileBiometricBtn.classList.add("hidden");
+  }
+}
+
+function openAuthModal(tab = "login") {
+  if (!els.authModal) return;
+  syncBiometricLoginVisibility();
+  if (els.authModal.classList.contains("hidden")) {
+    switchAuthTab(tab);
+    els.authModal.classList.remove("hidden");
+  }
+}
+
+function closeAuthModal() {
+  if (els.authModal) els.authModal.classList.add("hidden");
+}
+
+function closeBiometricPromptModal() {
+  if (els.biometricPromptModal) els.biometricPromptModal.classList.add("hidden");
+}
+
+function maybePromptBiometricAfterLogin(user) {
+  if (!user || !els.biometricPromptModal) return;
+  if ((user.passkey_count || 0) > 0) {
+    localStorage.setItem("coclip_bio_enrolled", "1");
+    syncBiometricLoginVisibility();
+    return;
+  }
+  const deniedKey = `coclip_bio_denied_${user.id}`;
+  if (localStorage.getItem(deniedKey) === "1") return;
+  if (els.biometricPromptStatus) els.biometricPromptStatus.textContent = "";
+  els.biometricPromptModal.classList.remove("hidden");
+}
+
+async function applyAuthenticatedUser(user, { promptBiometrics = false } = {}) {
+  state.currentUser = user || null;
+  updateProfileAvatarBadge(state.currentUser);
+  syncBiometricLoginVisibility();
+  closeAuthModal();
+  if (state.view === "profile") {
+    await loadProfileView();
+  } else if (state.view === "settings") {
+    await loadMembershipsView();
+  } else if (state.view === "feed") {
+    await loadFeed();
+  }
+  if (promptBiometrics && state.currentUser) {
+    maybePromptBiometricAfterLogin(state.currentUser);
+  }
+}
+
+async function loginWithDemoAccount() {
+  const data = await api("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identifier: "you_demo", password: "demo1234" }),
+    silentAuth: true,
+  });
+  showToast(`Signed in as @${data.user.username}`);
+  await applyAuthenticatedUser(data.user, { promptBiometrics: true });
+}
+
+async function checkCurrentUser() {
+  try {
+    const data = await api("/api/auth/me", { silentAuth: true });
+    state.currentUser = data.authenticated ? data.user : null;
+    if (state.currentUser && (state.currentUser.passkey_count || 0) > 0) {
+      localStorage.setItem("coclip_bio_enrolled", "1");
+    }
+    updateProfileAvatarBadge(state.currentUser);
+    syncBiometricLoginVisibility();
+  } catch (_) {
+    state.currentUser = null;
+    updateProfileAvatarBadge(null);
+    syncBiometricLoginVisibility();
+  }
+}
+
+function renderProfileData(data) {
+  const p = data.profile;
+  selectedAvatarColor = p.avatar_color || "#25f4ee";
+  updateProfileAvatarBadge(p);
+
+  els.profileHeaderCard.innerHTML = `
+    <div class="profile-top-row">
+      <span class="profile-avatar-lg" style="background:${escapeHtml(selectedAvatarColor)}">${escapeHtml((p.display_name || "U")[0].toUpperCase())}</span>
+      <div>
+        <div style="font-size:19px;font-weight:800;">${escapeHtml(p.display_name)}</div>
+        <div style="font-size:13px;color:var(--cyan);">@${escapeHtml(p.username)} · ${escapeHtml(p.creator_category || "Video Creator")}</div>
+        ${p.location ? `<div style="font-size:12px;color:var(--muted);margin-top:2px;">📍 ${escapeHtml(p.location)}</div>` : ""}
+      </div>
+    </div>
+    ${p.bio ? `<p style="color:var(--text);">${escapeHtml(p.bio)}</p>` : ""}
+    <div class="profile-stats-row">
+      <div class="profile-stat"><div class="profile-stat-num">${p.video_count}</div><div class="profile-stat-label">Videos</div></div>
+      <div class="profile-stat"><div class="profile-stat-num">${p.following_count}</div><div class="profile-stat-label">Following</div></div>
+      <div class="profile-stat"><div class="profile-stat-num">${formatCount(p.follower_count)}</div><div class="profile-stat-label">Followers</div></div>
+      <div class="profile-stat"><div class="profile-stat-num">${p.active_memberships_count}</div><div class="profile-stat-label">Memberships</div></div>
+    </div>
+  `;
+
+  document.getElementById("profDisplayName").value = p.display_name || "";
+  document.getElementById("profUsername").value = p.username || "";
+  document.getElementById("profEmail").value = p.email || "";
+  document.getElementById("profPhone").value = p.phone || "";
+  document.getElementById("profCategory").value = p.creator_category || "Video Creator";
+  document.getElementById("profLocation").value = p.location || "";
+  document.getElementById("profWebsite").value = p.website || "";
+  if (els.profYoutubeChannel) els.profYoutubeChannel.value = p.youtube_channel_ref || "";
+  document.getElementById("profBio").value = p.bio || "";
+  document.querySelectorAll("#profColorSwatches .color-swatch").forEach((sw) => {
+    sw.classList.toggle("active", sw.dataset.color.toLowerCase() === selectedAvatarColor.toLowerCase());
+  });
+
+  els.myVideosCountBadge.textContent = `${data.videos.length} Video${data.videos.length === 1 ? "" : "s"}`;
+  if (data.videos.length === 0) {
+    els.myVideosGrid.innerHTML = `<p style="color: var(--muted); font-size: 13px;">You haven't uploaded any videos yet. Tap ➕ Upload to publish your first video!</p>`;
+  } else {
+    els.myVideosGrid.innerHTML = data.videos
+      .map(
+        (v) => `
+        <div class="access-card">
+          <h3>${escapeHtml(v.title)}</h3>
+          <p>${escapeHtml(v.description || "No description")}</p>
+          <div style="font-size:12px;color:var(--cyan);">${escapeHtml(v.hashtags)} · ♥ ${formatCount(v.like_count)}</div>
+        </div>
+      `
+      )
+      .join("");
+  }
+}
+
+function b64urlToBuf(str) {
+  const norm = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
+  const bin = atob(norm);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function bufToB64url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function checkBiometricSensorStatus() {
+  if (!window.isSecureContext || !window.PublicKeyCredential) {
+    return {
+      ok: false,
+      reason: "Device Face ID / Fingerprint requires HTTPS (your trycloudflare.com URL) or http://127.0.0.1.",
+    };
+  }
+  try {
+    const plat = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    return plat
+      ? { ok: true, reason: "Platform biometric sensor ready (Face ID / Touch ID / Windows Hello / Android Fingerprint)." }
+      : { ok: true, reason: "WebAuthn passkey ready (platform or security key)." };
+  } catch (_) {
+    return { ok: true, reason: "WebAuthn passkey supported." };
+  }
+}
+
+async function enrollBiometricPasskey(customLabel = "") {
+  const cap = await checkBiometricSensorStatus();
+  if (!cap.ok) throw new Error(cap.reason);
+
+  const opts = await api("/api/auth/passkey/register/options", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  const publicKey = {
+    challenge: b64urlToBuf(opts.challenge),
+    rp: opts.rp,
+    user: { ...opts.user, id: b64urlToBuf(opts.user.id) },
+    pubKeyCredParams: opts.pubKeyCredParams,
+    timeout: opts.timeout,
+    attestation: opts.attestation,
+    authenticatorSelection: opts.authenticatorSelection,
+    excludeCredentials: (opts.excludeCredentials || []).map((c) => ({ ...c, id: b64urlToBuf(c.id) })),
+  };
+  const cred = await navigator.credentials.create({ publicKey });
+  if (!cred) throw new Error("Biometric prompt was cancelled");
+
+  const label = customLabel || (navigator.userAgent.includes("Mobile") ? "Mobile Face ID / Fingerprint" : "Device Biometric Passkey");
+  const transports = typeof cred.response.getTransports === "function" ? cred.response.getTransports() : ["internal"];
+  return await api("/api/auth/passkey/register/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: cred.id,
+      device_label: label,
+      response: {
+        clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+        attestationObject: bufToB64url(cred.response.attestationObject),
+        transports,
+      },
+    }),
+  });
+}
+
+async function signInWithBiometricPasskey(identifier = "") {
+  const cap = await checkBiometricSensorStatus();
+  if (!cap.ok) throw new Error(cap.reason);
+
+  const opts = await api("/api/auth/passkey/login/options", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identifier: identifier.trim() }),
+    silentAuth: true,
+  });
+  const publicKey = {
+    challenge: b64urlToBuf(opts.challenge),
+    rpId: opts.rpId,
+    timeout: opts.timeout,
+    userVerification: opts.userVerification || "required",
+    allowCredentials: (opts.allowCredentials || []).map((c) => ({ ...c, id: b64urlToBuf(c.id) })),
+  };
+  const assertion = await navigator.credentials.get({ publicKey });
+  if (!assertion) throw new Error("Biometric verification cancelled");
+
+  const data = await api("/api/auth/passkey/login/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: assertion.id,
+      rawId: bufToB64url(assertion.rawId),
+      response: {
+        clientDataJSON: bufToB64url(assertion.response.clientDataJSON),
+        authenticatorData: bufToB64url(assertion.response.authenticatorData),
+        signature: bufToB64url(assertion.response.signature),
+      },
+    }),
+    silentAuth: true,
+  });
+  showToast(`Verified with Face ID / Fingerprint as @${data.user.username}`);
+  await applyAuthenticatedUser(data.user);
+}
+
+async function loadPasskeysList() {
+  if (!els.passkeysList || !state.currentUser) return;
+  const cap = await checkBiometricSensorStatus();
+  if (els.biometricSupportNote) {
+    els.biometricSupportNote.textContent = cap.reason;
+  }
+  try {
+    const res = await api("/api/auth/passkeys", { silentAuth: true });
+    const list = res.passkeys || [];
+    if (list.length > 0) {
+      localStorage.setItem("coclip_bio_enrolled", "1");
+    } else {
+      localStorage.removeItem("coclip_bio_enrolled");
+    }
+    syncBiometricLoginVisibility();
+    if (list.length === 0) {
+      els.passkeysList.innerHTML = `<p style="color:var(--muted);font-size:12px;">No Face ID / Fingerprint devices linked yet.</p>`;
+      return;
+    }
+    els.passkeysList.innerHTML = "";
+    for (const pk of list) {
+      const item = document.createElement("div");
+      item.className = "channel-item";
+      item.innerHTML = `
+        <div class="channel-item-meta">
+          <div class="channel-item-name">🛡️ ${escapeHtml(pk.device_label)}</div>
+          <div class="channel-item-sub">Sign-ins verified: ${pk.sign_count || 0}</div>
+        </div>
+        <button class="btn-secondary" type="button" data-del-pk="${escapeHtml(pk.credential_id)}">Remove</button>
+      `;
+      item.querySelector("[data-del-pk]").addEventListener("click", async () => {
+        try {
+          await api(`/api/auth/passkeys/${encodeURIComponent(pk.credential_id)}`, { method: "DELETE" });
+          showToast("Biometric device removed");
+          await loadPasskeysList();
+        } catch (err) {
+          if (els.passkeyStatus) els.passkeyStatus.textContent = err.message;
+        }
+      });
+      els.passkeysList.appendChild(item);
+    }
+  } catch (_) {}
+}
+
+async function loadProfileView() {
+  if (!state.currentUser) {
+    if (els.profileAuthPrompt) els.profileAuthPrompt.classList.remove("hidden");
+    if (els.profileSignedInBody) els.profileSignedInBody.classList.add("hidden");
+    return;
+  }
+  if (els.profileAuthPrompt) els.profileAuthPrompt.classList.add("hidden");
+  if (els.profileSignedInBody) els.profileSignedInBody.classList.remove("hidden");
+  const data = await api("/api/profile");
+  renderProfileData(data);
+  await loadPasskeysList();
+}
+
+document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchAuthTab(btn.dataset.authTab));
+});
+
+document.querySelectorAll("[data-toggle-pw]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const inp = document.getElementById(btn.dataset.togglePw);
+    if (!inp) return;
+    const reveal = inp.type === "password";
+    inp.type = reveal ? "text" : "password";
+    btn.textContent = reveal ? "🙈" : "👁️";
+  });
+});
+
+if (els.closeAuthModalBtn) {
+  els.closeAuthModalBtn.addEventListener("click", closeAuthModal);
+}
+if (els.authModal) {
+  els.authModal.addEventListener("click", (e) => {
+    if (e.target === els.authModal) closeAuthModal();
+  });
+}
+if (els.openAuthFromProfileBtn) {
+  els.openAuthFromProfileBtn.addEventListener("click", () => openAuthModal("login"));
+}
+if (els.openRegisterFromProfileBtn) {
+  els.openRegisterFromProfileBtn.addEventListener("click", () => openAuthModal("register"));
+}
+if (els.switchToRegisterBtn) {
+  els.switchToRegisterBtn.addEventListener("click", () => {
+    const typed = document.getElementById("authLoginIdent")?.value.trim() || "";
+    switchAuthTab("register");
+    if (typed.includes("@") && document.getElementById("authRegEmail")) {
+      document.getElementById("authRegEmail").value = typed;
+    } else if (typed && document.getElementById("authRegUsername")) {
+      document.getElementById("authRegUsername").value = typed.replace(/^@+/, "");
+    }
+  });
+}
+if (els.profileBiometricBtn) {
+  els.profileBiometricBtn.addEventListener("click", () => {
+    signInWithBiometricPasskey("").catch((err) => showToast(err.message));
+  });
+}
+if (els.biometricLoginBtn) {
+  els.biometricLoginBtn.addEventListener("click", async () => {
+    const ident = document.getElementById("authLoginIdent")?.value.trim() || "";
+    els.loginStatus.textContent = "Waiting for Face ID / Fingerprint sensor...";
+    try {
+      await signInWithBiometricPasskey(ident);
+    } catch (err) {
+      els.loginStatus.textContent = err.message;
+    }
+  });
+}
+if (els.enrollPasskeyBtn) {
+  els.enrollPasskeyBtn.addEventListener("click", async () => {
+    const label = els.passkeyDeviceLabel?.value.trim() || "";
+    els.passkeyStatus.textContent = "Follow your device Face ID / Fingerprint prompt...";
+    try {
+      const res = await enrollBiometricPasskey(label);
+      if (els.passkeyDeviceLabel) els.passkeyDeviceLabel.value = "";
+      localStorage.setItem("coclip_bio_enrolled", "1");
+      if (state.currentUser) localStorage.removeItem(`coclip_bio_denied_${state.currentUser.id}`);
+      syncBiometricLoginVisibility();
+      els.passkeyStatus.textContent = `Enabled: ${res.device_label}`;
+      showToast("Face ID / Fingerprint linked to your account!");
+      await loadPasskeysList();
+    } catch (err) {
+      els.passkeyStatus.textContent = err.message;
+    }
+  });
+}
+
+function dismissBiometricPrompt() {
+  if (state.currentUser) {
+    localStorage.setItem(`coclip_bio_denied_${state.currentUser.id}`, "1");
+  }
+  closeBiometricPromptModal();
+  showToast("Skipped — you can enable Face ID / Fingerprint anytime in Profile.");
+}
+
+if (els.denyBiometricPromptBtn) {
+  els.denyBiometricPromptBtn.addEventListener("click", dismissBiometricPrompt);
+}
+if (els.closeBiometricPromptBtn) {
+  els.closeBiometricPromptBtn.addEventListener("click", dismissBiometricPrompt);
+}
+if (els.acceptBiometricPromptBtn) {
+  els.acceptBiometricPromptBtn.addEventListener("click", async () => {
+    if (els.biometricPromptStatus) {
+      els.biometricPromptStatus.textContent = "Waiting for device Face ID / Fingerprint sensor...";
+    }
+    try {
+      await enrollBiometricPasskey();
+      localStorage.setItem("coclip_bio_enrolled", "1");
+      if (state.currentUser) {
+        state.currentUser.passkey_count = (state.currentUser.passkey_count || 0) + 1;
+        localStorage.removeItem(`coclip_bio_denied_${state.currentUser.id}`);
+      }
+      syncBiometricLoginVisibility();
+      closeBiometricPromptModal();
+      showToast("Face ID / Fingerprint enabled for one-tap login!");
+      if (state.view === "profile") await loadPasskeysList();
+    } catch (err) {
+      if (els.biometricPromptStatus) els.biometricPromptStatus.textContent = err.message;
+    }
+  });
+}
+if (els.changePasswordForm) {
+  els.changePasswordForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.changePwStatus.textContent = "Updating password...";
+    try {
+      await api("/api/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          current_password: document.getElementById("curPwInput").value,
+          new_password: document.getElementById("newPwInput").value,
+        }),
+      });
+      els.changePasswordForm.reset();
+      els.changePwStatus.textContent = "Password updated and old sessions signed out.";
+      showToast("Password updated securely!");
+    } catch (err) {
+      els.changePwStatus.textContent = err.message;
+    }
+  });
+}
+if (els.profileDemoLoginBtn) {
+  els.profileDemoLoginBtn.addEventListener("click", () => {
+    loginWithDemoAccount().catch((err) => showToast(err.message));
+  });
+}
+if (els.demoLoginBtn) {
+  els.demoLoginBtn.addEventListener("click", () => {
+    loginWithDemoAccount().catch((err) => {
+      if (els.loginStatus) els.loginStatus.textContent = err.message;
+    });
+  });
+}
+if (els.loginForm) {
+  els.loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.loginStatus.textContent = "Signing in...";
+    try {
+      const data = await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          identifier: document.getElementById("authLoginIdent").value.trim(),
+          password: document.getElementById("authLoginPass").value,
+        }),
+        silentAuth: true,
+      });
+      els.loginForm.reset();
+      showToast(`Welcome back, ${data.user.display_name}!`);
+      await applyAuthenticatedUser(data.user, { promptBiometrics: true });
+    } catch (err) {
+      els.loginStatus.textContent = err.message;
+    }
+  });
+}
+
+const regPwEl = document.getElementById("authRegPassword");
+if (regPwEl && els.pwStrengthHint) {
+  regPwEl.addEventListener("input", () => {
+    const val = regPwEl.value;
+    if (!val) {
+      els.pwStrengthHint.textContent = "";
+      return;
+    }
+    const okLen = val.length >= 8;
+    const okMix = /[A-Za-z]/.test(val) && /[0-9]/.test(val);
+    if (okLen && okMix && /[^A-Za-z0-9]/.test(val)) {
+      els.pwStrengthHint.textContent = "Password strength: Strong";
+    } else if (okLen && okMix) {
+      els.pwStrengthHint.textContent = "Password strength: Good (meets requirements)";
+    } else {
+      els.pwStrengthHint.textContent = "Use at least 8 characters with letters and numbers";
+    }
+  });
+}
+
+if (els.registerForm) {
+  els.registerForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const displayName = document.getElementById("authRegDisplayName").value.trim();
+    const cleanUsername = document.getElementById("authRegUsername").value.trim().replace(/^@+/, "").replace(/\s+/g, "");
+    const email = document.getElementById("authRegEmail").value.trim();
+    const pw = document.getElementById("authRegPassword").value;
+    const pwConfirm = document.getElementById("authRegPasswordConfirm")?.value ?? pw;
+
+    if (!/^[A-Za-z0-9._]{3,30}$/.test(cleanUsername)) {
+      els.registerStatus.textContent = "Username must be 3-30 characters using letters, numbers, dots, or underscores";
+      return;
+    }
+    if (pw !== pwConfirm) {
+      els.registerStatus.textContent = "Passwords do not match";
+      return;
+    }
+    if (pw.length < 8 || !/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw)) {
+      els.registerStatus.textContent = "Password must be at least 8 characters with letters and numbers";
+      return;
+    }
+
+    els.registerStatus.textContent = "Creating account...";
+    try {
+      const data = await api("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          display_name: displayName,
+          username: cleanUsername,
+          email,
+          password: pw,
+        }),
+        silentAuth: true,
+      });
+
+      // Sign out the temporary setup session so user logs in intentionally via the Log In tab
+      await api("/api/auth/logout", { method: "POST", silentAuth: true }).catch(() => {});
+      state.currentUser = null;
+      updateProfileAvatarBadge(null);
+
+      els.registerForm.reset();
+      if (els.pwStrengthHint) els.pwStrengthHint.textContent = "";
+      const loginIdentEl = document.getElementById("authLoginIdent");
+      if (loginIdentEl) loginIdentEl.value = data.user.username || email;
+      const loginPassEl = document.getElementById("authLoginPass");
+      if (loginPassEl) loginPassEl.value = "";
+
+      els.registerStatus.classList.add("success");
+      els.registerStatus.textContent = `Account @${data.user.username} created! Select "Log In" above to sign in.`;
+      showToast(`Account @${data.user.username} created! Please select Log In to sign in.`);
+    } catch (err) {
+      els.registerStatus.classList.remove("success");
+      els.registerStatus.textContent = err.message;
+    }
+  });
+}
+if (els.logoutBtn) {
+  els.logoutBtn.addEventListener("click", async () => {
+    try {
+      await api("/api/auth/logout", { method: "POST", silentAuth: true });
+      state.currentUser = null;
+      updateProfileAvatarBadge(null);
+      showToast("Logged out");
+      if (state.view === "profile") {
+        await loadProfileView();
+      } else {
+        await loadFeed();
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+document.querySelectorAll("#profColorSwatches .color-swatch").forEach((sw) => {
+  sw.addEventListener("click", () => {
+    selectedAvatarColor = sw.dataset.color;
+    document.querySelectorAll("#profColorSwatches .color-swatch").forEach((b) => b.classList.remove("active"));
+    sw.classList.add("active");
+  });
+});
+
+if (els.profileForm) {
+  els.profileForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.profileStatus.textContent = "Saving profile...";
+    try {
+      const data = await api("/api/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          display_name: document.getElementById("profDisplayName").value.trim(),
+          username: document.getElementById("profUsername").value.trim(),
+          email: document.getElementById("profEmail").value.trim(),
+          phone: document.getElementById("profPhone").value.trim(),
+          creator_category: document.getElementById("profCategory").value,
+          location: document.getElementById("profLocation").value.trim(),
+          website: document.getElementById("profWebsite").value.trim(),
+          youtube_channel_ref: els.profYoutubeChannel ? els.profYoutubeChannel.value.trim() : "",
+          bio: document.getElementById("profBio").value.trim(),
+          avatar_color: selectedAvatarColor,
+        }),
+      });
+      renderProfileData(data);
+      els.profileStatus.textContent = "Profile updated!";
+      showToast("Profile saved!");
+    } catch (err) {
+      els.profileStatus.textContent = err.message;
+    }
+  });
+}
+
+if (els.syncProfileYtBtn) {
+  els.syncProfileYtBtn.addEventListener("click", async () => {
+    const channelRef = els.profYoutubeChannel ? els.profYoutubeChannel.value.trim() : "";
+    els.profileStatus.textContent = "Syncing YouTube channel videos & sounds...";
+    try {
+      const res = await api("/api/profile/sync-youtube", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ youtube_channel_ref: channelRef }),
+      });
+      els.profileStatus.textContent = `Synced ${res.synced_count} video(s) from ${res.channel_title}!`;
+      showToast(`Synced ${res.synced_count} YouTube video(s) & sounds!`);
+      await loadProfileView();
+      await loadFeed();
+    } catch (err) {
+      els.profileStatus.textContent = err.message;
+    }
+  });
+}
+
 // Navigation & Events
 document.querySelectorAll(".nav-btn[data-view]").forEach((btn) => {
   btn.addEventListener("click", async () => {
@@ -883,6 +1690,7 @@ document.querySelectorAll(".nav-btn[data-view]").forEach((btn) => {
     els.feedView.classList.toggle("hidden", state.view !== "feed");
     els.accessView.classList.toggle("hidden", state.view !== "access");
     els.settingsView.classList.toggle("hidden", state.view !== "settings");
+    if (els.profileView) els.profileView.classList.toggle("hidden", state.view !== "profile");
 
     if (state.view === "feed") {
       state.tab = btn.dataset.tab;
@@ -896,6 +1704,11 @@ document.querySelectorAll(".nav-btn[data-view]").forEach((btn) => {
       els.commentDrawer.classList.add("hidden");
       closeLinksPopover();
       await loadMembershipsView();
+    } else if (state.view === "profile") {
+      els.commentDrawer.classList.add("hidden");
+      closeLinksPopover();
+      els.profileStatus.textContent = "";
+      await loadProfileView();
     } else if (state.view === "access") {
       els.commentDrawer.classList.add("hidden");
       closeLinksPopover();
@@ -984,6 +1797,7 @@ document.querySelectorAll("#platformPills .pill-btn").forEach((pill) => {
       els.feedView.classList.remove("hidden");
       els.accessView.classList.add("hidden");
       els.settingsView.classList.add("hidden");
+      if (els.profileView) els.profileView.classList.add("hidden");
     }
     closeLinksPopover();
     await loadFeed();
@@ -1073,9 +1887,9 @@ els.closeModalBtn.addEventListener("click", () => {
   els.uploadModal.classList.add("hidden");
 });
 
-document.querySelectorAll(".modal-tab").forEach((tabBtn) => {
+document.querySelectorAll("#uploadModal .modal-tab[data-modal-tab]").forEach((tabBtn) => {
   tabBtn.addEventListener("click", () => {
-    document.querySelectorAll(".modal-tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#uploadModal .modal-tab[data-modal-tab]").forEach((b) => b.classList.remove("active"));
     tabBtn.classList.add("active");
     const mode = tabBtn.dataset.modalTab;
     els.uploadForm.classList.toggle("hidden", mode !== "upload");
@@ -1155,7 +1969,7 @@ els.channelAddForm.addEventListener("submit", async (e) => {
 });
 
 setInterval(() => {
-  if (els.autoSyncToggle && els.autoSyncToggle.checked) {
+  if (state.currentUser && els.autoSyncToggle && els.autoSyncToggle.checked) {
     syncAllChannels(true);
   }
 }, 60000);
@@ -1241,6 +2055,7 @@ window.addEventListener("keydown", (e) => {
 });
 
 loadFeed().catch((err) => showToast(err.message));
+checkCurrentUser();
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {

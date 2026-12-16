@@ -1,0 +1,12 @@
+FROM python:3.13-slim
+
+WORKDIR /app
+COPY coclip.py ./
+COPY static ./static
+
+ENV HOST=0.0.0.0
+ENV PORT=80
+ENV COCLIP_DATA_DIR=/tmp/coclip-data
+
+EXPOSE 80
+CMD ["python", "coclip.py"]

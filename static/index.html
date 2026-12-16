@@ -39,13 +39,23 @@
           </span>
           <span>Links</span>
         </button>
-        <button class="nav-btn" data-view="access" title="API Access Guide" aria-label="API Access Guide">
+        <button class="nav-btn hidden" data-view="access" title="API Access Guide" aria-label="API Access Guide">
           <span class="nav-icon">🔑</span>
           <span>Guide</span>
         </button>
         <button class="nav-btn" data-view="settings" title="Settings" aria-label="Settings">
           <span class="nav-icon">⚙️</span>
           <span>Settings</span>
+        </button>
+        <button class="nav-btn" data-view="profile" title="Profile" aria-label="Profile">
+          <span class="nav-icon">
+            <span id="navProfileAvatar" class="nav-profile-badge" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16">
+                <path d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12Zm0 2c-4.42 0-8 2.24-8 5v1h16v-1c0-2.76-3.58-5-8-5Z" fill="currentColor" />
+              </svg>
+            </span>
+          </span>
+          <span>Profile</span>
         </button>
       </nav>
     </aside>
@@ -136,6 +146,34 @@
             </p>
           </div>
           <div id="accessContent" class="access-grid"></div>
+          <div class="access-card" id="profileSecurityCard">
+            <h3>Security, Face ID &amp; Fingerprint Sensor</h3>
+            <p id="biometricSupportNote">Link your phone or laptop biometric sensor (Face ID, Touch ID, Windows Hello, or Android Fingerprint) for passwordless one-tap login.</p>
+            <div class="channel-add-row" style="margin-top:6px;">
+              <input id="passkeyDeviceLabel" type="text" placeholder="Device label (e.g., iPhone Face ID, Laptop Fingerprint)" maxlength="60" />
+              <button id="enrollPasskeyBtn" class="btn-cyan" type="button">Enable Face ID / Fingerprint</button>
+            </div>
+            <div id="passkeyStatus" class="form-status"></div>
+            <div id="passkeysList" class="channels-list" style="margin-top:8px;"></div>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+            <h4>Update Password</h4>
+            <form id="changePasswordForm" class="modal-form" style="margin-top:8px;">
+              <div class="form-row">
+                <label>
+                  <span>Current Password *</span>
+                  <input id="curPwInput" type="password" placeholder="Current password" required />
+                </label>
+                <label>
+                  <span>New Password (8+ chars, letters &amp; numbers) *</span>
+                  <input id="newPwInput" type="password" minlength="8" placeholder="New strong password" required />
+                </label>
+              </div>
+              <div id="changePwStatus" class="form-status"></div>
+              <button class="btn-secondary" type="submit">Update Password</button>
+            </form>
+          </div>
+
           <div class="webhook-log-card">
             <div class="webhook-log-header">
               <h2>Recent Simulated Webhook Events</h2>
@@ -197,6 +235,34 @@
             <div id="membershipPlansGrid" class="access-grid"></div>
           </div>
 
+          <div class="access-card" id="profileSecurityCard">
+            <h3>Security, Face ID &amp; Fingerprint Sensor</h3>
+            <p id="biometricSupportNote">Link your phone or laptop biometric sensor (Face ID, Touch ID, Windows Hello, or Android Fingerprint) for passwordless one-tap login.</p>
+            <div class="channel-add-row" style="margin-top:6px;">
+              <input id="passkeyDeviceLabel" type="text" placeholder="Device label (e.g., iPhone Face ID, Laptop Fingerprint)" maxlength="60" />
+              <button id="enrollPasskeyBtn" class="btn-cyan" type="button">Enable Face ID / Fingerprint</button>
+            </div>
+            <div id="passkeyStatus" class="form-status"></div>
+            <div id="passkeysList" class="channels-list" style="margin-top:8px;"></div>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+            <h4>Update Password</h4>
+            <form id="changePasswordForm" class="modal-form" style="margin-top:8px;">
+              <div class="form-row">
+                <label>
+                  <span>Current Password *</span>
+                  <input id="curPwInput" type="password" placeholder="Current password" required />
+                </label>
+                <label>
+                  <span>New Password (8+ chars, letters &amp; numbers) *</span>
+                  <input id="newPwInput" type="password" minlength="8" placeholder="New strong password" required />
+                </label>
+              </div>
+              <div id="changePwStatus" class="form-status"></div>
+              <button class="btn-secondary" type="submit">Update Password</button>
+            </form>
+          </div>
+
           <div class="webhook-log-card">
             <div class="webhook-log-header">
               <h2>Creator Community Polls</h2>
@@ -221,6 +287,143 @@
               <li><strong>iPhone / iPad (Safari):</strong> Open the URL above → tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</li>
               <li><strong>Android (Chrome):</strong> Open the URL above → tap <strong>⋮ Menu</strong> → <strong>Install App</strong> / <strong>Add to Home Screen</strong>.</li>
             </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- User Profile View -->
+      <section id="profileView" class="access-view hidden">
+        <div class="access-container">
+          <div class="access-header">
+            <h1>Your Profile</h1>
+            <p>Sign in or create an account to save your profile, likes, memberships, and uploaded reels.</p>
+          </div>
+
+          <div id="profileAuthPrompt" class="access-card hidden">
+            <h3>Sign In or Create Your CoClip Account</h3>
+            <p>First time here? Create an account in seconds — or sign in with your password, Face ID, or Fingerprint sensor.</p>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">
+              <button id="openRegisterFromProfileBtn" class="btn-primary" type="button">Create Free Account</button>
+              <button id="openAuthFromProfileBtn" class="btn-secondary" type="button">Log In</button>
+              <button id="profileBiometricBtn" class="btn-cyan hidden" type="button">🛡️ Face ID / Fingerprint</button>
+              <button id="profileDemoLoginBtn" class="btn-secondary" type="button">Try Demo (@you_demo)</button>
+            </div>
+          </div>
+
+          <div id="profileSignedInBody">
+            <div id="profileHeaderCard" class="access-card profile-header-card"></div>
+
+            <div class="access-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h3>Required &amp; Creator Details</h3>
+                <button id="logoutBtn" class="btn-secondary" type="button">Log Out</button>
+              </div>
+              <p>Fields marked with <strong>*</strong> are required to personalize comments, uploads, and channel perks.</p>
+              <form id="profileForm" class="modal-form">
+              <div class="form-row">
+                <label>
+                  <span>Full / Display Name *</span>
+                  <input id="profDisplayName" type="text" placeholder="e.g., Alex Morgan" required />
+                </label>
+                <label>
+                  <span>Username / Handle *</span>
+                  <input id="profUsername" type="text" placeholder="e.g., alex.creates" pattern="[A-Za-z0-9._]{3,30}" required />
+                </label>
+              </div>
+              <div class="form-row">
+                <label>
+                  <span>Email Address *</span>
+                  <input id="profEmail" type="email" placeholder="you@example.com" required />
+                </label>
+                <label>
+                  <span>Phone Number</span>
+                  <input id="profPhone" type="tel" placeholder="+1 555 010 9988" />
+                </label>
+              </div>
+              <div class="form-row">
+                <label>
+                  <span>Creator Category</span>
+                  <select id="profCategory">
+                    <option value="Video Creator">Video Creator</option>
+                    <option value="Tech &amp; Dev">Tech &amp; Dev</option>
+                    <option value="Food &amp; Cooking">Food &amp; Cooking</option>
+                    <option value="Music &amp; Audio">Music &amp; Audio</option>
+                    <option value="Education">Education</option>
+                    <option value="Gaming">Gaming</option>
+                    <option value="Lifestyle">Lifestyle</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Location</span>
+                  <input id="profLocation" type="text" placeholder="e.g., Mumbai, India" />
+                </label>
+              </div>
+              <label>
+                <span>Website / Social Link</span>
+                <input id="profWebsite" type="url" placeholder="https://yourwebsite.com" />
+              </label>
+              <label>
+                <span>YouTube Channel / Profile Sync (videos &amp; sounds auto-sync to your profile)</span>
+                <div class="channel-add-row">
+                  <input id="profYoutubeChannel" type="text" placeholder="e.g., @yourhandle, channel URL, or UC... ID" />
+                  <button id="syncProfileYtBtn" class="btn-cyan" type="button">Sync YouTube</button>
+                </div>
+              </label>
+              <label>
+                <span>Bio</span>
+                <textarea id="profBio" rows="2" maxlength="240" placeholder="Tell viewers about yourself and your videos..."></textarea>
+              </label>
+              <div>
+                <div style="font-size: 13px; color: var(--muted); margin-bottom: 8px;">Avatar Accent Color</div>
+                <div id="profColorSwatches" class="color-swatch-row">
+                  <button class="color-swatch active" type="button" data-color="#25f4ee" style="background:#25f4ee" aria-label="Cyan"></button>
+                  <button class="color-swatch" type="button" data-color="#fe2c55" style="background:#fe2c55" aria-label="Coral Red"></button>
+                  <button class="color-swatch" type="button" data-color="#8b5cf6" style="background:#8b5cf6" aria-label="Violet"></button>
+                  <button class="color-swatch" type="button" data-color="#f59e0b" style="background:#f59e0b" aria-label="Amber"></button>
+                  <button class="color-swatch" type="button" data-color="#10b981" style="background:#10b981" aria-label="Emerald"></button>
+                  <button class="color-swatch" type="button" data-color="#3b82f6" style="background:#3b82f6" aria-label="Blue"></button>
+                </div>
+              </div>
+              <div id="profileStatus" class="form-status"></div>
+              <button class="btn-primary" type="submit">Save Profile</button>
+            </form>
+          </div>
+
+          <div class="access-card" id="profileSecurityCard">
+            <h3>Security, Face ID &amp; Fingerprint Sensor</h3>
+            <p id="biometricSupportNote">Link your phone or laptop biometric sensor (Face ID, Touch ID, Windows Hello, or Android Fingerprint) for passwordless one-tap login.</p>
+            <div class="channel-add-row" style="margin-top:6px;">
+              <input id="passkeyDeviceLabel" type="text" placeholder="Device label (e.g., iPhone Face ID, Laptop Fingerprint)" maxlength="60" />
+              <button id="enrollPasskeyBtn" class="btn-cyan" type="button">Enable Face ID / Fingerprint</button>
+            </div>
+            <div id="passkeyStatus" class="form-status"></div>
+            <div id="passkeysList" class="channels-list" style="margin-top:8px;"></div>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+            <h4>Update Password</h4>
+            <form id="changePasswordForm" class="modal-form" style="margin-top:8px;">
+              <div class="form-row">
+                <label>
+                  <span>Current Password *</span>
+                  <input id="curPwInput" type="password" placeholder="Current password" required />
+                </label>
+                <label>
+                  <span>New Password (8+ chars, letters &amp; numbers) *</span>
+                  <input id="newPwInput" type="password" minlength="8" placeholder="New strong password" required />
+                </label>
+              </div>
+              <div id="changePwStatus" class="form-status"></div>
+              <button class="btn-secondary" type="submit">Update Password</button>
+            </form>
+          </div>
+
+          <div class="webhook-log-card">
+            <div class="webhook-log-header">
+              <h2>Your Published Videos</h2>
+              <span id="myVideosCountBadge" class="member-badge-pill">0 Videos</span>
+            </div>
+            <div id="myVideosGrid" class="access-grid"></div>
+          </div>
           </div>
         </div>
       </section>
@@ -397,6 +600,93 @@
       </div>
       <p id="joinModalSubtitle" class="modal-note"></p>
       <div id="joinModalPlans" class="join-plans-list"></div>
+    </div>
+  </div>
+
+  <!-- Account Auth Modal -->
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalHeading">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="authModalHeading">Welcome to CoClip</h2>
+        <button id="closeAuthModalBtn" class="icon-close" type="button" aria-label="Close sign in dialog">✕</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button class="modal-tab active" data-auth-tab="login" type="button">Log In</button>
+        <button class="modal-tab" data-auth-tab="register" type="button">Create Account</button>
+      </div>
+
+      <form id="loginForm" class="modal-form">
+        <label>
+          <span>Username or Email *</span>
+          <input id="authLoginIdent" type="text" autocomplete="username" placeholder="e.g., alex.creates or you@example.com" required />
+        </label>
+        <label>
+          <span>Password *</span>
+          <div class="pw-input-wrap">
+            <input id="authLoginPass" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+            <button class="pw-eye-btn" type="button" data-toggle-pw="authLoginPass" aria-label="Show or hide password">👁️</button>
+          </div>
+        </label>
+        <div id="loginStatus" class="form-status"></div>
+        <button class="btn-primary full-width" type="submit">Log In</button>
+        <button id="biometricLoginBtn" class="btn-cyan full-width hidden" type="button">🛡️ Sign In with Face ID / Fingerprint</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="switchToRegisterBtn" class="btn-secondary" style="flex:1;" type="button">New here? Create Account →</button>
+          <button id="demoLoginBtn" class="btn-secondary" style="flex:1;" type="button">Demo (@you_demo)</button>
+        </div>
+      </form>
+
+      <form id="registerForm" class="modal-form hidden">
+        <div class="form-row">
+          <label>
+            <span>Full / Display Name *</span>
+            <input id="authRegDisplayName" type="text" autocomplete="name" placeholder="e.g., Alex Morgan" required />
+          </label>
+          <label>
+            <span>Username *</span>
+            <input id="authRegUsername" type="text" autocomplete="username" placeholder="e.g., alex.creates" required />
+          </label>
+        </div>
+        <label>
+          <span>Email Address *</span>
+          <input id="authRegEmail" type="email" autocomplete="email" placeholder="you@example.com" required />
+        </label>
+        <div class="form-row">
+          <label>
+            <span>Password (8+ chars, letters &amp; numbers) *</span>
+            <div class="pw-input-wrap">
+              <input id="authRegPassword" type="password" autocomplete="new-password" placeholder="Create strong password" minlength="8" required />
+              <button class="pw-eye-btn" type="button" data-toggle-pw="authRegPassword" aria-label="Show or hide password">👁️</button>
+            </div>
+          </label>
+          <label>
+            <span>Confirm Password *</span>
+            <input id="authRegPasswordConfirm" type="password" autocomplete="new-password" placeholder="Repeat password" minlength="8" required />
+          </label>
+        </div>
+        <div id="pwStrengthHint" class="form-status"></div>
+        <div id="registerStatus" class="form-status"></div>
+        <button class="btn-cyan full-width" type="submit">Create Account &amp; Continue</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Post-Login Face ID / Fingerprint Prompt -->
+  <div id="biometricPromptModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="biometricPromptTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="biometricPromptTitle">Enable Face ID / Fingerprint?</h2>
+        <button id="closeBiometricPromptBtn" class="icon-close" type="button" aria-label="Dismiss biometric setup">✕</button>
+      </div>
+      <p class="modal-note">
+        Link your device's Face ID, Touch ID, Windows Hello, or Fingerprint sensor for faster, secure one-tap sign in next time. You can also turn this on or off later in Profile.
+      </p>
+      <div id="biometricPromptStatus" class="form-status"></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button id="acceptBiometricPromptBtn" class="btn-cyan" style="flex:1;" type="button">🛡️ Enable Face ID / Fingerprint</button>
+        <button id="denyBiometricPromptBtn" class="btn-secondary" style="flex:1;" type="button">Deny</button>
+      </div>
     </div>
   </div>
 

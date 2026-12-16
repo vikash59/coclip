@@ -7,13 +7,18 @@ and simulates TikTok Login Kit + Display API v2 + Webhooks integration locally.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import math
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import sqlite3
+import struct
 import threading
 import time
 import urllib.parse
@@ -23,16 +28,222 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
+_default_data_dir = Path("/tmp/coclip-data") if (os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV")) else BASE_DIR
+DATA_DIR = Path(os.environ.get("COCLIP_DATA_DIR") or _default_data_dir)
 STATIC_DIR = BASE_DIR / "static"
-UPLOADS_DIR = BASE_DIR / "uploads"
-DB_PATH = BASE_DIR / "coclip.db"
+UPLOADS_DIR = DATA_DIR / "uploads"
+DB_PATH = DATA_DIR / "coclip.db"
 
-CURRENT_USER_ID = "user_viewer_1"
+DEMO_USER_ID = "user_viewer_1"
+SESSION_COOKIE_NAME = "coclip_session"
+SESSION_TTL_SEC = 30 * 86400
+AUTH_CHALLENGE_TTL_SEC = 300
+MAX_LOGIN_FAILURES = 5
+LOGIN_WINDOW_SEC = 300
+LOGIN_LOCK_SEC = 120
+
+# NIST P-256 curve constants (FIPS 186-4 / secp256r1) for dependency-free WebAuthn ES256 verification
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_A = _P256_P - 3
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_P256_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+_P256_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(val: str) -> bytes:
+    pad = "=" * (-len(val) % 4)
+    return base64.urlsafe_b64decode((val + pad).encode("ascii"))
+
+
+def hash_session_token(token: str) -> str:
+    """Hash session tokens with SHA-256 so raw bearer tokens are never stored in SQLite."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def validate_strong_password(password: str) -> str | None:
+    """Validate password complexity requirements; return error message or None if valid."""
+    if len(password) < 8:
+        return "Password must be at least 8 characters with letters and numbers"
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"[0-9]", password):
+        return "Password must include at least one letter and one number"
+    return None
+
+
+def _cbor_decode_item(buf: bytes, pos: int) -> tuple[Any, int]:
+    """Minimal RFC 8949 CBOR decoder for WebAuthn attestationObject and COSE keys."""
+    if pos >= len(buf):
+        raise ValueError("Unexpected end of CBOR payload")
+    initial = buf[pos]
+    pos += 1
+    major = initial >> 5
+    addl = initial & 0x1F
+
+    def read_uint(info: int, cur: int) -> tuple[int, int]:
+        if info < 24:
+            return info, cur
+        if info == 24:
+            return buf[cur], cur + 1
+        if info == 25:
+            return struct.unpack(">H", buf[cur : cur + 2])[0], cur + 2
+        if info == 26:
+            return struct.unpack(">I", buf[cur : cur + 4])[0], cur + 4
+        if info == 27:
+            return struct.unpack(">Q", buf[cur : cur + 8])[0], cur + 8
+        raise ValueError(f"Unsupported CBOR additional info: {info}")
+
+    if major in (0, 1):
+        val, pos = read_uint(addl, pos)
+        return (val if major == 0 else -1 - val), pos
+    if major in (2, 3):
+        length, pos = read_uint(addl, pos)
+        raw = buf[pos : pos + length]
+        if len(raw) != length:
+            raise ValueError("Truncated CBOR string")
+        return (raw if major == 2 else raw.decode("utf-8")), pos + length
+    if major == 4:
+        count, pos = read_uint(addl, pos)
+        arr = []
+        for _ in range(count):
+            item, pos = _cbor_decode_item(buf, pos)
+            arr.append(item)
+        return arr, pos
+    if major == 5:
+        count, pos = read_uint(addl, pos)
+        mapping: dict[Any, Any] = {}
+        for _ in range(count):
+            k, pos = _cbor_decode_item(buf, pos)
+            v, pos = _cbor_decode_item(buf, pos)
+            mapping[k] = v
+        return mapping, pos
+    if major == 6:
+        _, pos = read_uint(addl, pos)
+        return _cbor_decode_item(buf, pos)
+    if major == 7:
+        if addl == 20:
+            return False, pos
+        if addl == 21:
+            return True, pos
+        if addl in (22, 23):
+            return None, pos
+        _, pos = read_uint(addl, pos)
+        return None, pos
+    raise ValueError(f"Unsupported CBOR major type: {major}")
+
+
+def cbor_decode(data: bytes) -> Any:
+    val, _ = _cbor_decode_item(data, 0)
+    return val
+
+
+def _p256_point_add(
+    p1: tuple[int, int] | None, p2: tuple[int, int] | None
+) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % _P256_P == 0:
+            return None
+        lam = ((3 * x1 * x1 + _P256_A) * pow(2 * y1, -1, _P256_P)) % _P256_P
+    else:
+        lam = ((y2 - y1) * pow((x2 - x1) % _P256_P, -1, _P256_P)) % _P256_P
+    x3 = (lam * lam - x1 - x2) % _P256_P
+    y3 = (lam * (x1 - x3) - y1) % _P256_P
+    return (x3, y3)
+
+
+def _p256_scalar_mul(k: int, pt: tuple[int, int]) -> tuple[int, int] | None:
+    res: tuple[int, int] | None = None
+    addend: tuple[int, int] | None = pt
+    k %= _P256_N
+    while k:
+        if k & 1:
+            res = _p256_point_add(res, addend)
+        addend = _p256_point_add(addend, addend)
+        k >>= 1
+    return res
+
+
+def _p256_is_on_curve(x: int, y: int) -> bool:
+    if not (0 <= x < _P256_P and 0 <= y < _P256_P):
+        return False
+    return (y * y - (x * x * x + _P256_A * x + _P256_B)) % _P256_P == 0
+
+
+def _decode_der_ecdsa_sig(der: bytes) -> tuple[int, int]:
+    """Decode an ASN.1 DER ECDSA signature into integer (r, s)."""
+    if len(der) < 8 or der[0] != 0x30:
+        raise ValueError("Invalid DER signature header")
+    idx = 2 if der[1] < 0x80 else 3
+    if der[idx] != 0x02:
+        raise ValueError("Invalid DER integer r")
+    r_len = der[idx + 1]
+    r = int.from_bytes(der[idx + 2 : idx + 2 + r_len], "big")
+    idx += 2 + r_len
+    if der[idx] != 0x02:
+        raise ValueError("Invalid DER integer s")
+    s_len = der[idx + 1]
+    s = int.from_bytes(der[idx + 2 : idx + 2 + s_len], "big")
+    return r, s
+
+
+def verify_p256_signature(pub_x: bytes, pub_y: bytes, der_sig: bytes, signed_data: bytes) -> bool:
+    """Verify a WebAuthn ES256 (NIST P-256 + SHA-256) signature in pure Python."""
+    try:
+        qx = int.from_bytes(pub_x, "big")
+        qy = int.from_bytes(pub_y, "big")
+        if not _p256_is_on_curve(qx, qy):
+            return False
+        r, s = _decode_der_ecdsa_sig(der_sig)
+        if not (1 <= r < _P256_N and 1 <= s < _P256_N):
+            return False
+        z = int.from_bytes(hashlib.sha256(signed_data).digest(), "big")
+        w = pow(s, -1, _P256_N)
+        u1 = (z * w) % _P256_N
+        u2 = (r * w) % _P256_N
+        p1 = _p256_scalar_mul(u1, (_P256_GX, _P256_GY))
+        p2 = _p256_scalar_mul(u2, (qx, qy))
+        pt = _p256_point_add(p1, p2)
+        if pt is None:
+            return False
+        return (pt[0] % _P256_N) == r
+    except Exception:
+        return False
+
+
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using scrypt with a random 16-byte salt."""
+    salt = os.urandom(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    """Verify a plaintext password against a stored scrypt hash safely."""
+    try:
+        scheme, salt_hex, hash_hex = stored.split("$", 2)
+        if scheme != "scrypt":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
 
 
 @contextmanager
@@ -194,6 +405,41 @@ def init_db() -> None:
                 last_seen_at INTEGER NOT NULL,
                 PRIMARY KEY (user_id, video_id)
             );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_attempts (
+                attempt_key TEXT PRIMARY KEY,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                first_fail_at INTEGER NOT NULL,
+                blocked_until INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_challenges (
+                challenge TEXT PRIMARY KEY,
+                purpose TEXT NOT NULL,
+                user_id TEXT DEFAULT '',
+                rp_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS webauthn_credentials (
+                credential_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                device_label TEXT NOT NULL DEFAULT 'Biometric Passkey',
+                public_key_x BLOB NOT NULL,
+                public_key_y BLOB NOT NULL,
+                alg INTEGER NOT NULL DEFAULT -7,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                transports_json TEXT NOT NULL DEFAULT '["internal"]',
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL
+            );
             """
         )
 
@@ -226,18 +472,40 @@ def init_db() -> None:
         if "last_error" not in ch_cols:
             conn.execute("ALTER TABLE channels ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
 
+        usr_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        for col_name in (
+            "email",
+            "phone",
+            "website",
+            "location",
+            "creator_category",
+            "youtube_channel_ref",
+            "youtube_channel_id",
+            "password_hash",
+        ):
+            if col_name not in usr_cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+
         existing = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
         now = int(time.time())
         if existing == 0:
             _seed_core_data(conn, now)
         _seed_membership_data(conn, now)
 
+        # Ensure optional demo user has a login password hash ("demo1234") and default email
+        demo_row = conn.execute("SELECT password_hash, email FROM users WHERE id = ?", (DEMO_USER_ID,)).fetchone()
+        if demo_row and not demo_row["password_hash"]:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, email = COALESCE(NULLIF(email, ''), 'demo@coclip.app') WHERE id = ?",
+                (hash_password("demo1234"), DEMO_USER_ID),
+            )
+
 
 def _seed_core_data(conn: sqlite3.Connection, now: int) -> None:
     """Seed initial demo users, videos, follows, comments, and webhook logs."""
     seed_users = [
         (
-            CURRENT_USER_ID,
+            DEMO_USER_ID,
             "open_demo_viewer",
             "you_demo",
             "Demo Viewer",
@@ -367,7 +635,7 @@ def _seed_core_data(conn: sqlite3.Connection, now: int) -> None:
 
     conn.execute(
         "INSERT INTO follows (follower_id, creator_id, created_at) VALUES (?, ?, ?)",
-        (CURRENT_USER_ID, "creator_1", now - 3000),
+        (DEMO_USER_ID, "creator_1", now - 3000),
     )
 
     seed_comments = [
@@ -568,12 +836,15 @@ TIER_RANK = {"free": 0, "supporter": 1, "vip": 2}
 
 def _record_interest_delta(
     conn: sqlite3.Connection,
+    user_id: str,
     creator_id: str,
     hashtags: str,
     delta: float,
     now: int | None = None,
 ) -> None:
     """Update user affinity weights for a video's creator and hashtags."""
+    if not user_id:
+        return
     ts = now or int(time.time())
     features = [f"creator:{creator_id}"]
     for raw_tag in (hashtags or "").split():
@@ -590,7 +861,7 @@ def _record_interest_delta(
                 score = MAX(-15.0, MIN(25.0, user_interests.score + excluded.score)),
                 updated_at = excluded.updated_at
             """,
-            (CURRENT_USER_ID, feat, delta, ts),
+            (user_id, feat, delta, ts),
         )
 
 
@@ -631,7 +902,7 @@ def _score_video_for_user(
     return round(score, 3)
 
 
-def serialize_video(row: sqlite3.Row, algo_score: float | None = None) -> dict[str, Any]:
+def serialize_video(row: sqlite3.Row, algo_score: float | None = None, viewer_id: str = "") -> dict[str, Any]:
     """Convert a joined video+creator SQLite row into JSON-ready dict with paywall gating."""
     is_exclusive = bool(row["is_exclusive"]) if "is_exclusive" in row.keys() else False
     required_tier = row["required_tier"] if "required_tier" in row.keys() else "free"
@@ -639,7 +910,7 @@ def serialize_video(row: sqlite3.Row, algo_score: float | None = None) -> dict[s
 
     has_access = (
         not is_exclusive
-        or row["creator_id"] == CURRENT_USER_ID
+        or (bool(viewer_id) and row["creator_id"] == viewer_id)
         or TIER_RANK.get(member_tier, 0) >= TIER_RANK.get(required_tier, 0)
     )
 
@@ -774,6 +1045,27 @@ def resolve_youtube_channel_id(raw_input: str) -> str:
     return found.group(1)
 
 
+def extract_youtube_sound_title(description: str, channel_title: str, video_title: str = "") -> str:
+    """Extract track/music attribution from YouTube descriptions when present."""
+    desc = (description or "").strip()
+    if desc:
+        lines = [ln.strip() for ln in desc.splitlines() if ln.strip()]
+        for idx, line in enumerate(lines):
+            labeled = re.match(r"^(?:music|song|track|sound|audio)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+            if labeled:
+                return labeled.group(1).strip(" -|•")[:90]
+            if line.startswith("♪"):
+                cleaned = line.lstrip("♪ ").strip()
+                if cleaned:
+                    return cleaned[:90]
+            if "provided to youtube by" in line.lower() and idx + 1 < len(lines):
+                track_line = lines[idx + 1].strip()
+                if track_line and not track_line.lower().startswith("http"):
+                    return track_line[:90]
+    base = (channel_title or video_title or "YouTube").strip()
+    return f"Original Sound · {base}"[:90]
+
+
 def fetch_youtube_rss_entries(channel_id: str, limit: int = 8) -> tuple[str, list[dict[str, Any]]]:
     """Fetch and parse recent uploads from a YouTube channel's public Atom RSS feed."""
     feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={urllib.parse.quote(channel_id)}"
@@ -806,6 +1098,7 @@ def fetch_youtube_rss_entries(channel_id: str, limit: int = 8) -> tuple[str, lis
                 "external_id": yt_id,
                 "title": title,
                 "description": desc[:240],
+                "music_title": extract_youtube_sound_title(desc, channel_title, title),
                 "published_ts": pub_ts,
                 "embed_link": f"https://www.youtube.com/embed/{yt_id}?rel=0",
                 "share_url": f"https://www.youtube.com/watch?v={yt_id}",
@@ -840,9 +1133,10 @@ def _insert_synced_videos(
     channel_title: str,
     entries: list[dict[str, Any]],
     source_type: str = "embed",
+    creator_id: str | None = None,
 ) -> int:
     """Insert unseen synced videos across any platform, deduplicating by (platform, external_id)."""
-    creator_id = ensure_channel_creator(conn, platform, channel_title)
+    target_creator_id = creator_id or ensure_channel_creator(conn, platform, channel_title)
     palette = {
         "youtube": "#ff0033,#25f4ee",
         "instagram": "#e1306c,#f77737",
@@ -860,6 +1154,9 @@ def _insert_synced_videos(
         if exists:
             continue
         vid_id = f"vid_{uuid.uuid4().hex[:8]}"
+        music_label = (item.get("music_title") or "").strip() or extract_youtube_sound_title(
+            item.get("description", ""), channel_title, item.get("title", "")
+        ) if platform == "youtube" else (item.get("music_title") or f"{platform.capitalize()} · {channel_title}")
         conn.execute(
             """
             INSERT INTO videos (
@@ -870,11 +1167,11 @@ def _insert_synced_videos(
             """,
             (
                 vid_id,
-                creator_id,
+                target_creator_id,
                 item["title"],
                 item.get("description", ""),
                 f"#{platform} #autosync",
-                f"{platform.capitalize()} · {channel_title}",
+                music_label,
                 source_type,
                 platform,
                 ext_id,
@@ -1123,15 +1420,108 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         """Keep console logging concise."""
         print(f"[{self.address_string()}] {format % args}")
 
-    def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+    def send_json(self, payload: Any, status: int = HTTPStatus.OK, extra_headers: list[tuple[str, str]] | None = None) -> None:
         """Serialize payload as UTF-8 JSON response."""
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        for hk, hv in extra_headers or []:
+            self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(body)
+
+    def _get_client_ip(self) -> str:
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        return xff or (self.client_address[0] if self.client_address else "127.0.0.1")
+
+    def _get_rp_id(self) -> str:
+        raw_host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1").split(",")[0].strip()
+        parsed = urllib.parse.urlparse(f"//{raw_host}")
+        return (parsed.hostname or "127.0.0.1").lower()
+
+    def _is_https_request(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        return proto == "https" or origin.startswith("https://")
+
+    @staticmethod
+    def _verify_webauthn_origin(origin: str, rp_id: str) -> bool:
+        try:
+            p = urllib.parse.urlparse(origin)
+            if not p.hostname or p.hostname.lower() != rp_id.lower():
+                return False
+            if p.scheme == "https":
+                return True
+            return p.scheme == "http" and p.hostname.lower() in {"127.0.0.1", "localhost"}
+        except Exception:
+            return False
+
+    def get_session_token(self) -> str:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except Exception:
+            return ""
+        morsel = cookie.get(SESSION_COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+    def get_session_user_id(self) -> str:
+        token = self.get_session_token()
+        if not token:
+            return ""
+        token_digest = hash_session_token(token)
+        now = int(time.time())
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT user_id FROM sessions WHERE token = ? AND expires_at > ?",
+                (token_digest, now),
+            ).fetchone()
+        return row["user_id"] if row else ""
+
+    def require_auth_user(self) -> str | None:
+        uid = self.get_session_user_id()
+        if not uid:
+            self.send_json(
+                {"error": "Please sign in or create an account to continue.", "auth_required": True},
+                HTTPStatus.UNAUTHORIZED,
+            )
+            return None
+        return uid
+
+    def _session_cookie_header(self, token: str, max_age: int = SESSION_TTL_SEC) -> tuple[str, str]:
+        sec = "; Secure" if self._is_https_request() else ""
+        return ("Set-Cookie", f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{sec}")
+
+    def _create_session_row(self, conn: sqlite3.Connection, user_id: str, now: int) -> str:
+        raw_token = secrets.token_urlsafe(32)
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (hash_session_token(raw_token), user_id, now, now + SESSION_TTL_SEC),
+        )
+        return raw_token
+
+    @staticmethod
+    def _serialize_user_summary(u: sqlite3.Row, passkey_count: int = 0) -> dict[str, Any]:
+        return {
+            "id": u["id"],
+            "username": u["username"],
+            "display_name": u["display_name"],
+            "email": u["email"] if "email" in u.keys() else "",
+            "avatar_color": u["avatar_color"],
+            "passkey_count": passkey_count,
+        }
 
     def read_json_body(self) -> dict[str, Any]:
         """Read and parse JSON request body safely."""
@@ -1148,10 +1538,16 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/feed":
             self.handle_get_feed(query)
+        elif path == "/api/auth/me":
+            self.handle_auth_me()
+        elif path == "/api/auth/passkeys":
+            self.handle_list_passkeys()
         elif path == "/api/channels":
             self.handle_get_channels()
         elif path == "/api/memberships":
             self.handle_get_memberships(query)
+        elif path == "/api/profile":
+            self.handle_get_profile()
         elif path == "/api/polls":
             self.handle_get_polls()
         elif path == "/api/access-requirements":
@@ -1182,7 +1578,23 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
-            if path == "/api/upload":
+            if path == "/api/auth/register":
+                self.handle_auth_register()
+            elif path == "/api/auth/login":
+                self.handle_auth_login()
+            elif path == "/api/auth/logout":
+                self.handle_auth_logout()
+            elif path == "/api/auth/change-password":
+                self.handle_change_password()
+            elif path == "/api/auth/passkey/register/options":
+                self.handle_passkey_register_options()
+            elif path == "/api/auth/passkey/register/verify":
+                self.handle_passkey_register_verify()
+            elif path == "/api/auth/passkey/login/options":
+                self.handle_passkey_login_options()
+            elif path == "/api/auth/passkey/login/verify":
+                self.handle_passkey_login_verify()
+            elif path == "/api/upload":
                 self.handle_file_upload()
             elif path == "/api/videos":
                 self.handle_create_video()
@@ -1204,6 +1616,10 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 self.handle_cancel_membership()
             elif path == "/api/premium/toggle":
                 self.handle_toggle_premium()
+            elif path == "/api/profile":
+                self.handle_update_profile()
+            elif path == "/api/profile/sync-youtube":
+                self.handle_sync_profile_youtube()
             elif path.startswith("/api/polls/") and path.endswith("/vote"):
                 poll_id = path.split("/")[3]
                 self.handle_vote_poll(poll_id)
@@ -1232,6 +1648,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/channels/"):
+            if not self.require_auth_user():
+                return
             channel_id = path.split("/")[3]
             with get_connection() as conn:
                 cur = conn.execute("DELETE FROM channels WHERE id = ?", (channel_id,))
@@ -1239,10 +1657,504 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                     self.send_json({"error": "Channel not found"}, HTTPStatus.NOT_FOUND)
                     return
             self.send_json({"deleted": True, "id": channel_id})
+        elif path.startswith("/api/auth/passkeys/"):
+            user_id = self.require_auth_user()
+            if not user_id:
+                return
+            cred_id = urllib.parse.unquote(path.split("/")[4])
+            with get_connection() as conn:
+                cur = conn.execute(
+                    "DELETE FROM webauthn_credentials WHERE credential_id = ? AND user_id = ?",
+                    (cred_id, user_id),
+                )
+                if cur.rowcount == 0:
+                    self.send_json({"error": "Passkey not found"}, HTTPStatus.NOT_FOUND)
+                    return
+            self.send_json({"deleted": True, "credential_id": cred_id})
         else:
             self.send_json({"error": "Endpoint not found"}, HTTPStatus.NOT_FOUND)
 
+    def handle_auth_me(self) -> None:
+        uid = self.get_session_user_id()
+        if not uid:
+            self.send_json({"authenticated": False, "user": None})
+            return
+        with get_connection() as conn:
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            pk_cnt = (
+                conn.execute("SELECT COUNT(*) AS cnt FROM webauthn_credentials WHERE user_id = ?", (uid,)).fetchone()["cnt"]
+                if u
+                else 0
+            )
+        if not u:
+            self.send_json({"authenticated": False, "user": None})
+            return
+        self.send_json({"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt)})
+
+    def handle_auth_register(self) -> None:
+        body = self.read_json_body()
+        display_name = (body.get("display_name") or "").strip()
+        raw_username = re.sub(r"\s+", "", (body.get("username") or "").strip().lstrip("@"))
+        email = (body.get("email") or "").strip().lower()
+        password = body.get("password") or ""
+
+        if not display_name:
+            self.send_json({"error": "Full / Display Name is required"}, HTTPStatus.BAD_REQUEST)
+            return
+        if not raw_username or not re.fullmatch(r"[A-Za-z0-9._]{3,30}", raw_username):
+            self.send_json(
+                {"error": "Username must be 3-30 characters using letters, numbers, dots, or underscores"},
+                HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if not email or "@" not in email or "." not in email.split("@", 1)[1]:
+            self.send_json({"error": "A valid Email Address is required"}, HTTPStatus.BAD_REQUEST)
+            return
+        pw_err = validate_strong_password(password)
+        if pw_err:
+            self.send_json({"error": pw_err}, HTTPStatus.BAD_REQUEST)
+            return
+
+        user_id = f"usr_{uuid.uuid4().hex[:10]}"
+        now = int(time.time())
+        pw_hash = hash_password(password)
+
+        with get_connection() as conn:
+            clash = conn.execute(
+                "SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR (email != '' AND LOWER(email) = LOWER(?))",
+                (raw_username, email),
+            ).fetchone()
+            if clash:
+                self.send_json({"error": "Username or email is already registered"}, HTTPStatus.CONFLICT)
+                return
+
+            conn.execute(
+                """
+                INSERT INTO users (
+                    id, open_id, username, display_name, avatar_color, bio,
+                    follower_count, following_count, oauth_connected, created_at,
+                    email, creator_category, password_hash
+                ) VALUES (?, ?, ?, ?, '#25f4ee', '', 0, 0, 0, ?, ?, 'Video Creator', ?)
+                """,
+                (user_id, f"local_{uuid.uuid4().hex[:10]}", raw_username, display_name, now, email, pw_hash),
+            )
+            raw_token = self._create_session_row(conn, user_id, now)
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+        self.send_json(
+            {"authenticated": True, "user": self._serialize_user_summary(u, 0)},
+            HTTPStatus.CREATED,
+            extra_headers=[self._session_cookie_header(raw_token)],
+        )
+
+    def handle_auth_login(self) -> None:
+        body = self.read_json_body()
+        identifier = (body.get("identifier") or body.get("username") or "").strip().lstrip("@")
+        password = body.get("password") or ""
+        if not identifier or not password:
+            self.send_json({"error": "Username/email and password are required"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        now = int(time.time())
+        attempt_key = f"{self._get_client_ip()}:{identifier.lower()}"
+
+        with get_connection() as conn:
+            att = conn.execute("SELECT * FROM auth_attempts WHERE attempt_key = ?", (attempt_key,)).fetchone()
+            if att and att["blocked_until"] > now:
+                wait_sec = att["blocked_until"] - now
+                self.send_json(
+                    {"error": f"Too many failed attempts. Try again in {wait_sec}s or use Face ID / Fingerprint."},
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                )
+                return
+
+            u = conn.execute(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR (email != '' AND LOWER(email) = LOWER(?))",
+                (identifier, identifier),
+            ).fetchone()
+            valid = bool(u and u["password_hash"] and verify_password(password, u["password_hash"]))
+            if not valid:
+                prev_count = att["fail_count"] if (att and (now - att["first_fail_at"]) <= LOGIN_WINDOW_SEC) else 0
+                first_at = att["first_fail_at"] if (att and prev_count > 0) else now
+                new_count = prev_count + 1
+                blocked_until = now + LOGIN_LOCK_SEC if new_count >= MAX_LOGIN_FAILURES else 0
+                conn.execute(
+                    """
+                    INSERT INTO auth_attempts (attempt_key, fail_count, first_fail_at, blocked_until)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(attempt_key) DO UPDATE SET
+                        fail_count = excluded.fail_count,
+                        first_fail_at = excluded.first_fail_at,
+                        blocked_until = excluded.blocked_until
+                    """,
+                    (attempt_key, new_count, first_at, blocked_until),
+                )
+                if not u:
+                    self.send_json(
+                        {
+                            "error": "No account found with that username or email. First time here? Click Create Account below.",
+                            "reason": "account_not_found",
+                        },
+                        HTTPStatus.UNAUTHORIZED,
+                    )
+                    return
+                self.send_json({"error": "Incorrect password. Please try again."}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            conn.execute("DELETE FROM auth_attempts WHERE attempt_key = ?", (attempt_key,))
+            raw_token = self._create_session_row(conn, u["id"], now)
+            pk_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM webauthn_credentials WHERE user_id = ?", (u["id"],)
+            ).fetchone()["cnt"]
+
+        self.send_json(
+            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt)},
+            HTTPStatus.OK,
+            extra_headers=[self._session_cookie_header(raw_token)],
+        )
+
+    def handle_auth_logout(self) -> None:
+        token = self.get_session_token()
+        if token:
+            with get_connection() as conn:
+                conn.execute("DELETE FROM sessions WHERE token = ?", (hash_session_token(token),))
+        self.send_json(
+            {"authenticated": False},
+            HTTPStatus.OK,
+            extra_headers=[self._session_cookie_header("", max_age=0)],
+        )
+
+    def handle_change_password(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        body = self.read_json_body()
+        current_pw = body.get("current_password") or ""
+        new_pw = body.get("new_password") or ""
+        pw_err = validate_strong_password(new_pw)
+        if pw_err:
+            self.send_json({"error": pw_err}, HTTPStatus.BAD_REQUEST)
+            return
+
+        now = int(time.time())
+        with get_connection() as conn:
+            u = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u or not u["password_hash"] or not verify_password(current_pw, u["password_hash"]):
+                self.send_json({"error": "Current password is incorrect"}, HTTPStatus.UNAUTHORIZED)
+                return
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pw), user_id))
+            # Rotate active sessions so any stolen session is invalidated
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            raw_token = self._create_session_row(conn, user_id, now)
+
+        self.send_json({"changed": True}, HTTPStatus.OK, extra_headers=[self._session_cookie_header(raw_token)])
+
+    def handle_list_passkeys(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        with get_connection() as conn:
+            rows = conn.execute(
+                "SELECT credential_id, device_label, alg, sign_count, transports_json, created_at, last_used_at FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            ).fetchall()
+        self.send_json(
+            {
+                "passkeys": [
+                    {
+                        "credential_id": r["credential_id"],
+                        "device_label": r["device_label"],
+                        "sign_count": r["sign_count"],
+                        "transports": json.loads(r["transports_json"] or "[]"),
+                        "created_at": r["created_at"],
+                        "last_used_at": r["last_used_at"],
+                    }
+                    for r in rows
+                ]
+            }
+        )
+
+    def handle_passkey_register_options(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        rp_id = self._get_rp_id()
+        now = int(time.time())
+        challenge = b64url_encode(secrets.token_bytes(32))
+
+        with get_connection() as conn:
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u:
+                self.send_json({"error": "User not found"}, HTTPStatus.NOT_FOUND)
+                return
+            existing = conn.execute(
+                "SELECT credential_id FROM webauthn_credentials WHERE user_id = ?", (user_id,)
+            ).fetchall()
+            conn.execute("DELETE FROM auth_challenges WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO auth_challenges (challenge, purpose, user_id, rp_id, expires_at) VALUES (?, 'register', ?, ?, ?)",
+                (challenge, user_id, rp_id, now + AUTH_CHALLENGE_TTL_SEC),
+            )
+
+        self.send_json(
+            {
+                "challenge": challenge,
+                "rp": {"name": "CoClip", "id": rp_id},
+                "user": {
+                    "id": b64url_encode(user_id.encode("utf-8")),
+                    "name": u["username"],
+                    "displayName": u["display_name"],
+                },
+                "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+                "timeout": 60000,
+                "attestation": "none",
+                "excludeCredentials": [
+                    {"type": "public-key", "id": r["credential_id"]} for r in existing
+                ],
+                "authenticatorSelection": {
+                    "authenticatorAttachment": "platform",
+                    "residentKey": "preferred",
+                    "userVerification": "required",
+                },
+            }
+        )
+
+    def handle_passkey_register_verify(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        body = self.read_json_body()
+        resp = body.get("response") or {}
+        client_data_b64 = resp.get("clientDataJSON") or ""
+        attestation_b64 = resp.get("attestationObject") or ""
+        device_label = (body.get("device_label") or "Face ID / Fingerprint Sensor").strip()[:60]
+        transports = resp.get("transports") if isinstance(resp.get("transports"), list) else ["internal"]
+
+        if not client_data_b64 or not attestation_b64:
+            self.send_json({"error": "Missing WebAuthn registration payload"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client_data = json.loads(b64url_decode(client_data_b64).decode("utf-8"))
+        except Exception:
+            self.send_json({"error": "Invalid clientDataJSON"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if client_data.get("type") != "webauthn.create":
+            self.send_json({"error": "Invalid WebAuthn ceremony type"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        challenge = client_data.get("challenge") or ""
+        rp_id = self._get_rp_id()
+        if not self._verify_webauthn_origin(client_data.get("origin") or "", rp_id):
+            self.send_json({"error": "Origin mismatch for biometric registration"}, HTTPStatus.FORBIDDEN)
+            return
+
+        now = int(time.time())
+        with get_connection() as conn:
+            ch_row = conn.execute(
+                "SELECT * FROM auth_challenges WHERE challenge = ? AND purpose = 'register' AND user_id = ? AND expires_at > ?",
+                (challenge, user_id, now),
+            ).fetchone()
+            if not ch_row:
+                self.send_json({"error": "Expired or invalid biometric challenge"}, HTTPStatus.BAD_REQUEST)
+                return
+            conn.execute("DELETE FROM auth_challenges WHERE challenge = ?", (challenge,))
+
+            try:
+                att_obj = cbor_decode(b64url_decode(attestation_b64))
+                auth_data = att_obj.get("authData") or b""
+                if len(auth_data) < 55:
+                    raise ValueError("Truncated authenticatorData")
+                expected_rp_hash = hashlib.sha256(ch_row["rp_id"].encode("utf-8")).digest()
+                if not hmac.compare_digest(auth_data[:32], expected_rp_hash):
+                    raise ValueError("RP ID hash mismatch")
+                flags = auth_data[32]
+                if not (flags & 0x01) or not (flags & 0x04) or not (flags & 0x40):
+                    raise ValueError("Biometric user verification and attested credential required")
+                sign_count = struct.unpack(">I", auth_data[33:37])[0]
+                cred_id_len = struct.unpack(">H", auth_data[53:55])[0]
+                cred_id_bytes = auth_data[55 : 55 + cred_id_len]
+                if len(cred_id_bytes) != cred_id_len or cred_id_len == 0:
+                    raise ValueError("Invalid credential ID length")
+                cose = cbor_decode(auth_data[55 + cred_id_len :])
+                if not isinstance(cose, dict) or cose.get(1) != 2 or cose.get(3) != -7 or cose.get(-1) != 1:
+                    raise ValueError("Unsupported biometric key algorithm (expected ES256 P-256)")
+                pub_x = cose.get(-2)
+                pub_y = cose.get(-3)
+                if not isinstance(pub_x, bytes) or not isinstance(pub_y, bytes) or len(pub_x) != 32 or len(pub_y) != 32:
+                    raise ValueError("Invalid P-256 public key coordinates")
+                if not _p256_is_on_curve(int.from_bytes(pub_x, "big"), int.from_bytes(pub_y, "big")):
+                    raise ValueError("Public key point is not on P-256 curve")
+            except Exception as exc:
+                self.send_json({"error": f"Biometric attestation failed: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            cred_id = b64url_encode(cred_id_bytes)
+            conn.execute(
+                """
+                INSERT INTO webauthn_credentials (
+                    credential_id, user_id, device_label, public_key_x, public_key_y,
+                    alg, sign_count, transports_json, created_at, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, -7, ?, ?, ?, ?)
+                ON CONFLICT(credential_id) DO UPDATE SET
+                    device_label = excluded.device_label,
+                    public_key_x = excluded.public_key_x,
+                    public_key_y = excluded.public_key_y,
+                    sign_count = excluded.sign_count,
+                    last_used_at = excluded.last_used_at
+                """,
+                (cred_id, user_id, device_label, pub_x, pub_y, sign_count, json.dumps(transports), now, now),
+            )
+
+        self.send_json({"registered": True, "credential_id": cred_id, "device_label": device_label}, HTTPStatus.CREATED)
+
+    def handle_passkey_login_options(self) -> None:
+        body = self.read_json_body()
+        identifier = (body.get("identifier") or "").strip().lstrip("@")
+        rp_id = self._get_rp_id()
+        now = int(time.time())
+        challenge = b64url_encode(secrets.token_bytes(32))
+        allow_creds: list[dict[str, Any]] = []
+        target_uid = ""
+
+        with get_connection() as conn:
+            if identifier:
+                u = conn.execute(
+                    "SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR (email != '' AND LOWER(email) = LOWER(?))",
+                    (identifier, identifier),
+                ).fetchone()
+                if u:
+                    target_uid = u["id"]
+                    creds = conn.execute(
+                        "SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?",
+                        (target_uid,),
+                    ).fetchall()
+                    allow_creds = [
+                        {"type": "public-key", "id": c["credential_id"], "transports": json.loads(c["transports_json"] or '["internal"]')}
+                        for c in creds
+                    ]
+                    if not allow_creds:
+                        self.send_json(
+                            {"error": "No Face ID / Fingerprint passkey saved on this account yet. Sign in with password first and enable biometrics in Profile."},
+                            HTTPStatus.NOT_FOUND,
+                        )
+                        return
+
+            conn.execute("DELETE FROM auth_challenges WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO auth_challenges (challenge, purpose, user_id, rp_id, expires_at) VALUES (?, 'login', ?, ?, ?)",
+                (challenge, target_uid, rp_id, now + AUTH_CHALLENGE_TTL_SEC),
+            )
+
+        self.send_json(
+            {
+                "challenge": challenge,
+                "rpId": rp_id,
+                "timeout": 60000,
+                "userVerification": "required",
+                "allowCredentials": allow_creds,
+            }
+        )
+
+    def handle_passkey_login_verify(self) -> None:
+        body = self.read_json_body()
+        cred_id = (body.get("id") or body.get("rawId") or "").strip()
+        resp = body.get("response") or {}
+        client_data_b64 = resp.get("clientDataJSON") or ""
+        auth_data_b64 = resp.get("authenticatorData") or ""
+        sig_b64 = resp.get("signature") or ""
+
+        if not cred_id or not client_data_b64 or not auth_data_b64 or not sig_b64:
+            self.send_json({"error": "Missing WebAuthn login verification payload"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client_data_bytes = b64url_decode(client_data_b64)
+            client_data = json.loads(client_data_bytes.decode("utf-8"))
+            auth_data = b64url_decode(auth_data_b64)
+            sig_bytes = b64url_decode(sig_b64)
+        except Exception:
+            self.send_json({"error": "Malformed WebAuthn login payload"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if client_data.get("type") != "webauthn.get":
+            self.send_json({"error": "Invalid WebAuthn assertion type"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        rp_id = self._get_rp_id()
+        if not self._verify_webauthn_origin(client_data.get("origin") or "", rp_id):
+            self.send_json({"error": "Origin mismatch during biometric sign-in"}, HTTPStatus.FORBIDDEN)
+            return
+
+        challenge = client_data.get("challenge") or ""
+        now = int(time.time())
+
+        with get_connection() as conn:
+            ch_row = conn.execute(
+                "SELECT * FROM auth_challenges WHERE challenge = ? AND purpose = 'login' AND expires_at > ?",
+                (challenge, now),
+            ).fetchone()
+            if not ch_row:
+                self.send_json({"error": "Expired or invalid biometric login challenge"}, HTTPStatus.UNAUTHORIZED)
+                return
+            conn.execute("DELETE FROM auth_challenges WHERE challenge = ?", (challenge,))
+
+            cred = conn.execute(
+                "SELECT * FROM webauthn_credentials WHERE credential_id = ?",
+                (cred_id,),
+            ).fetchone()
+            if not cred:
+                self.send_json({"error": "Unrecognized Face ID / Fingerprint passkey. Please log in with password and re-link."}, HTTPStatus.UNAUTHORIZED)
+                return
+            if ch_row["user_id"] and ch_row["user_id"] != cred["user_id"]:
+                self.send_json({"error": "Passkey does not match requested account"}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            if len(auth_data) < 37:
+                self.send_json({"error": "Truncated authenticatorData"}, HTTPStatus.BAD_REQUEST)
+                return
+            expected_rp_hash = hashlib.sha256(ch_row["rp_id"].encode("utf-8")).digest()
+            if not hmac.compare_digest(auth_data[:32], expected_rp_hash):
+                self.send_json({"error": "RP ID mismatch"}, HTTPStatus.UNAUTHORIZED)
+                return
+            flags = auth_data[32]
+            if (flags & 0x05) != 0x05:
+                self.send_json({"error": "Device biometric verification failed (UV required)"}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            new_count = struct.unpack(">I", auth_data[33:37])[0]
+            old_count = int(cred["sign_count"])
+            if old_count > 0 and new_count <= old_count:
+                self.send_json({"error": "Security alert: passkey counter replay detected"}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            signed_payload = auth_data + hashlib.sha256(client_data_bytes).digest()
+            if not verify_p256_signature(cred["public_key_x"], cred["public_key_y"], sig_bytes, signed_payload):
+                self.send_json({"error": "Invalid biometric signature"}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            conn.execute(
+                "UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE credential_id = ?",
+                (new_count, now, cred_id),
+            )
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (cred["user_id"],)).fetchone()
+            if not u:
+                self.send_json({"error": "User not found"}, HTTPStatus.NOT_FOUND)
+                return
+            raw_token = self._create_session_row(conn, u["id"], now)
+            pk_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM webauthn_credentials WHERE user_id = ?", (u["id"],)
+            ).fetchone()["cnt"]
+
+        self.send_json(
+            {"authenticated": True, "user": self._serialize_user_summary(u, pk_cnt)},
+            HTTPStatus.OK,
+            extra_headers=[self._session_cookie_header(raw_token)],
+        )
+
     def handle_get_feed(self, query: dict[str, list[str]]) -> None:
+        viewer_id = self.get_session_user_id()
         tab = query.get("tab", ["for_you"])[0]
         platform = query.get("platform", ["all"])[0].strip().lower()
         search = query.get("q", [""])[0].strip().lower()
@@ -1269,7 +2181,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             JOIN users u ON u.id = v.creator_id
             WHERE 1 = 1
         """
-        params: list[Any] = [CURRENT_USER_ID, CURRENT_USER_ID, CURRENT_USER_ID]
+        params: list[Any] = [viewer_id, viewer_id, viewer_id]
 
         if tab == "following":
             sql += """
@@ -1278,7 +2190,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                     WHERE f.creator_id = u.id AND f.follower_id = ?
                 )
             """
-            params.append(CURRENT_USER_ID)
+            params.append(viewer_id)
 
         if platform and platform != "all":
             if platform == "uploaded":
@@ -1305,22 +2217,30 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
         with get_connection() as conn:
             rows = conn.execute(sql, params).fetchall()
-            prem_row = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (CURRENT_USER_ID,)).fetchone()
+            prem_row = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (viewer_id,)).fetchone() if viewer_id else None
             premium_active = bool(prem_row["active"]) if prem_row else False
-            interests = {
-                r["feature_key"]: float(r["score"])
-                for r in conn.execute(
-                    "SELECT feature_key, score FROM user_interests WHERE user_id = ?",
-                    (CURRENT_USER_ID,),
-                ).fetchall()
-            }
-            watch_map = {
-                r["video_id"]: r
-                for r in conn.execute(
-                    "SELECT video_id, watch_sec, skipped, last_seen_at FROM watch_history WHERE user_id = ?",
-                    (CURRENT_USER_ID,),
-                ).fetchall()
-            }
+            interests = (
+                {
+                    r["feature_key"]: float(r["score"])
+                    for r in conn.execute(
+                        "SELECT feature_key, score FROM user_interests WHERE user_id = ?",
+                        (viewer_id,),
+                    ).fetchall()
+                }
+                if viewer_id
+                else {}
+            )
+            watch_map = (
+                {
+                    r["video_id"]: r
+                    for r in conn.execute(
+                        "SELECT video_id, watch_sec, skipped, last_seen_at FROM watch_history WHERE user_id = ?",
+                        (viewer_id,),
+                    ).fetchall()
+                }
+                if viewer_id
+                else {}
+            )
             creators = conn.execute(
                 """
                 SELECT id, username, display_name, avatar_color, follower_count, oauth_connected,
@@ -1336,7 +2256,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 WHERE id != ?
                 ORDER BY follower_count DESC
                 """,
-                (CURRENT_USER_ID, CURRENT_USER_ID, CURRENT_USER_ID),
+                (viewer_id, viewer_id, viewer_id),
             ).fetchall()
 
         now = int(time.time())
@@ -1350,7 +2270,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
         self.send_json(
             {
-                "videos": [serialize_video(r, algo_score=s) for s, r in scored_rows],
+                "videos": [serialize_video(r, algo_score=s, viewer_id=viewer_id) for s, r in scored_rows],
                 "premium_active": premium_active,
                 "creators": [
                     {
@@ -1370,6 +2290,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
     def handle_file_upload(self) -> None:
         """Save an uploaded binary video file to uploads/ and return its local URL."""
+        if not self.require_auth_user():
+            return
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > 100 * 1024 * 1024:
             self.send_json({"error": "File size must be between 1 byte and 100 MB"}, HTTPStatus.BAD_REQUEST)
@@ -1394,13 +2316,16 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
     def handle_create_video(self) -> None:
         """Create a new video post (uploaded file, demo reel, or embedded social URL)."""
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         body = self.read_json_body()
         title = (body.get("title") or "").strip()
         if not title:
             self.send_json({"error": "Title is required"}, HTTPStatus.BAD_REQUEST)
             return
 
-        creator_id = body.get("creator_id") or CURRENT_USER_ID
+        creator_id = body.get("creator_id") or user_id
         video_url = (body.get("video_url") or "").strip()
         source_url = (body.get("source_url") or "").strip()
 
@@ -1437,6 +2362,14 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             is_exclusive = 1 if required_tier != "free" else 0
 
             share_url = custom_share_url or f"https://www.tiktok.com/@{creator['username']}/video/{video_id}"
+            raw_desc = (body.get("description") or "").strip()
+            raw_music = (body.get("music_title") or "").strip()
+            if not raw_music:
+                raw_music = (
+                    extract_youtube_sound_title(raw_desc, creator["username"], title)
+                    if platform == "youtube"
+                    else "Original Sound"
+                )
             conn.execute(
                 """
                 INSERT INTO videos (
@@ -1449,9 +2382,9 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                     video_id,
                     creator_id,
                     title,
-                    (body.get("description") or "").strip(),
+                    raw_desc,
                     (body.get("hashtags") or f"#{platform} #fyp").strip(),
-                    (body.get("music_title") or "Original Sound").strip(),
+                    raw_music,
                     source_type,
                     platform,
                     external_id,
@@ -1465,9 +2398,9 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                     now,
                 ),
             )
-            row = self._fetch_video_row(conn, video_id)
+            row = self._fetch_video_row(conn, video_id, user_id)
 
-        self.send_json({"video": serialize_video(row)}, HTTPStatus.CREATED)
+        self.send_json({"video": serialize_video(row, viewer_id=user_id)}, HTTPStatus.CREATED)
 
     def handle_get_channels(self) -> None:
         with get_connection() as conn:
@@ -1475,6 +2408,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"channels": [serialize_channel(r) for r in rows]})
 
     def handle_add_channel(self) -> None:
+        if not self.require_auth_user():
+            return
         body = self.read_json_body()
         platform = (body.get("platform") or "youtube").strip().lower()
         raw_ref = (body.get("channel_ref") or "").strip()
@@ -1539,6 +2474,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"channel": serialize_channel(updated), "imported_count": imported}, HTTPStatus.CREATED)
 
     def handle_update_channel_token(self, channel_id: str) -> None:
+        if not self.require_auth_user():
+            return
         body = self.read_json_body()
         token = (body.get("access_token") or "").strip()
         if not token:
@@ -1556,6 +2493,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"channel": serialize_channel(row)})
 
     def handle_toggle_channel_autosync(self, channel_id: str) -> None:
+        if not self.require_auth_user():
+            return
         with get_connection() as conn:
             row = conn.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
             if not row:
@@ -1567,6 +2506,8 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"channel": serialize_channel(updated)})
 
     def handle_sync_channels(self) -> None:
+        if not self.require_auth_user():
+            return
         body = self.read_json_body()
         target_id = body.get("channel_id")
         allow_demo = bool(body.get("allow_demo", False))
@@ -1589,6 +2530,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"imported_count": total_imported, "errors": errors})
 
     def handle_get_memberships(self, query: dict[str, list[str]]) -> None:
+        viewer_id = self.get_session_user_id()
         creator_filter = query.get("creator_id", [""])[0].strip()
         with get_connection() as conn:
             plan_sql = """
@@ -1603,22 +2545,28 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             plan_sql += " ORDER BY u.follower_count DESC, mp.price_monthly_cents ASC"
             plan_rows = conn.execute(plan_sql, params).fetchall()
 
-            active_rows = conn.execute(
-                """
-                SELECT m.*, mp.name AS plan_name, mp.price_monthly_cents, mp.badge_label, mp.perks_json, mp.emojis_json,
-                       u.username, u.display_name, u.avatar_color
-                FROM memberships m
-                JOIN membership_plans mp ON mp.id = m.plan_id
-                JOIN users u ON u.id = m.creator_id
-                WHERE m.user_id = ? AND m.status = 'active'
-                ORDER BY m.started_at DESC
-                """,
-                (CURRENT_USER_ID,),
-            ).fetchall()
+            active_rows = (
+                conn.execute(
+                    """
+                    SELECT m.*, mp.name AS plan_name, mp.price_monthly_cents, mp.badge_label, mp.perks_json, mp.emojis_json,
+                           u.username, u.display_name, u.avatar_color
+                    FROM memberships m
+                    JOIN membership_plans mp ON mp.id = m.plan_id
+                    JOIN users u ON u.id = m.creator_id
+                    WHERE m.user_id = ? AND m.status = 'active'
+                    ORDER BY m.started_at DESC
+                    """,
+                    (viewer_id,),
+                ).fetchall()
+                if viewer_id
+                else []
+            )
 
-            prem_row = conn.execute(
-                "SELECT active FROM platform_premium WHERE user_id = ?", (CURRENT_USER_ID,)
-            ).fetchone()
+            prem_row = (
+                conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (viewer_id,)).fetchone()
+                if viewer_id
+                else None
+            )
             premium_active = bool(prem_row["active"]) if prem_row else False
 
         plans = [
@@ -1674,9 +2622,12 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         )
 
     def handle_toggle_premium(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         now = int(time.time())
         with get_connection() as conn:
-            row = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (CURRENT_USER_ID,)).fetchone()
+            row = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (user_id,)).fetchone()
             new_state = 0 if (row and row["active"]) else 1
             conn.execute(
                 """
@@ -1684,11 +2635,193 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 VALUES (?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at
                 """,
-                (CURRENT_USER_ID, new_state, now),
+                (user_id, new_state, now),
             )
         self.send_json({"active": bool(new_state)})
 
+    def handle_get_profile(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        with get_connection() as conn:
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u:
+                self.send_json({"error": "User not found"}, HTTPStatus.NOT_FOUND)
+                return
+            following_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM follows WHERE follower_id = ?", (user_id,)
+            ).fetchone()["cnt"]
+            memberships_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM memberships WHERE user_id = ? AND status = 'active'",
+                (user_id,),
+            ).fetchone()["cnt"]
+            prem = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (user_id,)).fetchone()
+            my_videos = conn.execute(
+                """
+                SELECT
+                    v.*,
+                    u.open_id, u.username, u.display_name, u.avatar_color,
+                    u.follower_count, u.oauth_connected,
+                    'vip' AS member_tier,
+                    EXISTS(SELECT 1 FROM likes l WHERE l.video_id = v.id AND l.user_id = ?) AS is_liked,
+                    0 AS is_following
+                FROM videos v
+                JOIN users u ON u.id = v.creator_id
+                WHERE v.creator_id = ?
+                ORDER BY v.created_at DESC
+                """,
+                (user_id, user_id),
+            ).fetchall()
+
+        self.send_json(
+            {
+                "profile": {
+                    "id": u["id"],
+                    "username": u["username"],
+                    "display_name": u["display_name"],
+                    "email": u["email"] if "email" in u.keys() else "",
+                    "phone": u["phone"] if "phone" in u.keys() else "",
+                    "website": u["website"] if "website" in u.keys() else "",
+                    "location": u["location"] if "location" in u.keys() else "",
+                    "creator_category": u["creator_category"] if "creator_category" in u.keys() else "",
+                    "youtube_channel_ref": u["youtube_channel_ref"] if "youtube_channel_ref" in u.keys() else "",
+                    "youtube_channel_id": u["youtube_channel_id"] if "youtube_channel_id" in u.keys() else "",
+                    "bio": u["bio"],
+                    "avatar_color": u["avatar_color"],
+                    "follower_count": u["follower_count"],
+                    "following_count": following_cnt,
+                    "active_memberships_count": memberships_cnt,
+                    "premium_active": bool(prem["active"]) if prem else False,
+                    "video_count": len(my_videos),
+                },
+                "videos": [serialize_video(r, viewer_id=user_id) for r in my_videos],
+            }
+        )
+
+    def handle_update_profile(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        body = self.read_json_body()
+        display_name = (body.get("display_name") or "").strip()
+        raw_username = (body.get("username") or "").strip().lstrip("@")
+        email = (body.get("email") or "").strip()
+
+        if not display_name:
+            self.send_json({"error": "Full / Display Name is required"}, HTTPStatus.BAD_REQUEST)
+            return
+        if not raw_username or not re.fullmatch(r"[A-Za-z0-9._]{3,30}", raw_username):
+            self.send_json(
+                {"error": "Username must be 3-30 characters using letters, numbers, dots, or underscores"},
+                HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if not email or "@" not in email or "." not in email.split("@", 1)[1]:
+            self.send_json({"error": "A valid Email Address is required"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        phone = (body.get("phone") or "").strip()[:30]
+        website = (body.get("website") or "").strip()[:200]
+        location = (body.get("location") or "").strip()[:80]
+        creator_category = (body.get("creator_category") or "Video Creator").strip()[:60]
+        youtube_channel_ref = (body.get("youtube_channel_ref") or "").strip()[:200]
+        yt_id_match = re.search(r"(UC[A-Za-z0-9_-]{20,})", youtube_channel_ref)
+        youtube_channel_id = yt_id_match.group(1) if yt_id_match else ""
+        bio = (body.get("bio") or "").strip()[:240]
+        avatar_color = (body.get("avatar_color") or "#25f4ee").strip()
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", avatar_color):
+            avatar_color = "#25f4ee"
+
+        with get_connection() as conn:
+            clash = conn.execute(
+                "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?",
+                (raw_username, user_id),
+            ).fetchone()
+            if clash:
+                self.send_json({"error": "That username is already taken"}, HTTPStatus.CONFLICT)
+                return
+
+            conn.execute(
+                """
+                UPDATE users
+                SET display_name = ?, username = ?, email = ?, phone = ?,
+                    website = ?, location = ?, creator_category = ?,
+                    youtube_channel_ref = ?, youtube_channel_id = CASE WHEN ? != '' THEN ? ELSE youtube_channel_id END,
+                    bio = ?, avatar_color = ?
+                WHERE id = ?
+                """,
+                (
+                    display_name,
+                    raw_username,
+                    email,
+                    phone,
+                    website,
+                    location,
+                    creator_category,
+                    youtube_channel_ref,
+                    youtube_channel_id,
+                    youtube_channel_id,
+                    bio,
+                    avatar_color,
+                    user_id,
+                ),
+            )
+        self.handle_get_profile()
+
+    def handle_sync_profile_youtube(self) -> None:
+        """Link and sync a user's YouTube channel directly into their own CoClip profile."""
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        body = self.read_json_body()
+        raw_ref = (body.get("youtube_channel_ref") or "").strip()[:200]
+
+        with get_connection() as conn:
+            u = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u:
+                self.send_json({"error": "User not found"}, HTTPStatus.NOT_FOUND)
+                return
+            if not raw_ref:
+                raw_ref = (u["youtube_channel_ref"] or "").strip() if "youtube_channel_ref" in u.keys() else ""
+            if not raw_ref:
+                self.send_json(
+                    {"error": "Enter your YouTube @handle, channel URL, or UC... channel ID first"},
+                    HTTPStatus.BAD_REQUEST,
+                )
+                return
+
+        try:
+            channel_id = resolve_youtube_channel_id(raw_ref)
+            channel_title, entries = fetch_youtube_rss_entries(channel_id)
+        except Exception as exc:
+            self.send_json({"error": f"YouTube profile sync failed: {exc}"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET youtube_channel_ref = ?, youtube_channel_id = ? WHERE id = ?",
+                (raw_ref, channel_id, user_id),
+            )
+            synced_count = _insert_synced_videos(
+                conn,
+                "youtube",
+                channel_title,
+                entries,
+                source_type="embed",
+                creator_id=user_id,
+            )
+
+        self.send_json(
+            {
+                "synced_count": synced_count,
+                "channel_title": channel_title,
+                "youtube_channel_ref": raw_ref,
+                "youtube_channel_id": channel_id,
+            }
+        )
+
     def handle_get_polls(self) -> None:
+        viewer_id = self.get_session_user_id()
         with get_connection() as conn:
             rows = conn.execute(
                 """
@@ -1699,7 +2832,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 JOIN users u ON u.id = p.creator_id
                 ORDER BY p.created_at DESC
                 """,
-                (CURRENT_USER_ID, CURRENT_USER_ID),
+                (viewer_id, viewer_id),
             ).fetchall()
 
             polls = []
@@ -1733,6 +2866,9 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"polls": polls})
 
     def handle_vote_poll(self, poll_id: str) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         body = self.read_json_body()
         if "option_idx" not in body:
             self.send_json({"error": "option_idx is required"}, HTTPStatus.BAD_REQUEST)
@@ -1751,7 +2887,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             if poll["members_only"]:
                 mem = conn.execute(
                     "SELECT 1 FROM memberships WHERE user_id = ? AND creator_id = ? AND status = 'active'",
-                    (CURRENT_USER_ID, poll["creator_id"]),
+                    (user_id, poll["creator_id"]),
                 ).fetchone()
                 if not mem:
                     self.send_json({"error": "Join this creator's membership to vote on members-only polls."}, HTTPStatus.FORBIDDEN)
@@ -1762,11 +2898,14 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(poll_id, user_id) DO UPDATE SET option_idx = excluded.option_idx, created_at = excluded.created_at
                 """,
-                (poll_id, CURRENT_USER_ID, opt_idx, int(time.time())),
+                (poll_id, user_id, opt_idx, int(time.time())),
             )
         self.send_json({"voted": True, "poll_id": poll_id, "option_idx": opt_idx})
 
     def handle_subscribe_membership(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         body = self.read_json_body()
         plan_id = (body.get("plan_id") or "").strip()
         if not plan_id:
@@ -1790,7 +2929,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                     status = 'active',
                     started_at = excluded.started_at
                 """,
-                (CURRENT_USER_ID, plan["creator_id"], plan["id"], plan["tier_code"], now),
+                (user_id, plan["creator_id"], plan["id"], plan["tier_code"], now),
             )
             unlocked = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM videos WHERE creator_id = ? AND is_exclusive = 1",
@@ -1809,6 +2948,9 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         )
 
     def handle_cancel_membership(self) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         body = self.read_json_body()
         creator_id = (body.get("creator_id") or "").strip()
         if not creator_id:
@@ -1818,7 +2960,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         with get_connection() as conn:
             cur = conn.execute(
                 "DELETE FROM memberships WHERE user_id = ? AND creator_id = ?",
-                (CURRENT_USER_ID, creator_id),
+                (user_id, creator_id),
             )
             if cur.rowcount == 0:
                 self.send_json({"error": "Active membership not found"}, HTTPStatus.NOT_FOUND)
@@ -1917,6 +3059,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         event = (body.get("event") or "view").strip().lower()
         skipped = 1 if (event == "skip" or (event == "view" and watch_sec < 2.0)) else 0
         now = int(time.time())
+        user_id = self.get_session_user_id()
 
         with get_connection() as conn:
             video = conn.execute(
@@ -1929,17 +3072,18 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
             if event in {"view", "complete", "skip"}:
                 conn.execute("UPDATE videos SET view_count = view_count + 1 WHERE id = ?", (video_id,))
-                conn.execute(
-                    """
-                    INSERT INTO watch_history (user_id, video_id, watch_sec, skipped, last_seen_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, video_id) DO UPDATE SET
-                        watch_sec = MAX(watch_history.watch_sec, excluded.watch_sec),
-                        skipped = excluded.skipped,
-                        last_seen_at = excluded.last_seen_at
-                    """,
-                    (CURRENT_USER_ID, video_id, watch_sec, skipped, now),
-                )
+                if user_id:
+                    conn.execute(
+                        """
+                        INSERT INTO watch_history (user_id, video_id, watch_sec, skipped, last_seen_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, video_id) DO UPDATE SET
+                            watch_sec = MAX(watch_history.watch_sec, excluded.watch_sec),
+                            skipped = excluded.skipped,
+                            last_seen_at = excluded.last_seen_at
+                        """,
+                        (user_id, video_id, watch_sec, skipped, now),
+                    )
 
             delta_map = {
                 "skip": -1.5,
@@ -1949,11 +3093,15 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 "share": 4.5,
             }
             delta = delta_map.get(event, 1.8 if watch_sec >= 4.0 else (-1.2 if skipped else 0.3))
-            _record_interest_delta(conn, video["creator_id"], video["hashtags"], delta, now)
+            if user_id:
+                _record_interest_delta(conn, user_id, video["creator_id"], video["hashtags"], delta, now)
 
-        self.send_json({"recorded": True, "video_id": video_id, "skipped": bool(skipped), "delta": delta})
+        self.send_json({"recorded": bool(user_id), "video_id": video_id, "skipped": bool(skipped), "delta": delta if user_id else 0.0})
 
     def handle_toggle_like(self, video_id: str) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         with get_connection() as conn:
             video = conn.execute("SELECT id, creator_id, hashtags FROM videos WHERE id = ?", (video_id,)).fetchone()
             if not video:
@@ -1962,21 +3110,21 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
             liked = conn.execute(
                 "SELECT 1 FROM likes WHERE user_id = ? AND video_id = ?",
-                (CURRENT_USER_ID, video_id),
+                (user_id, video_id),
             ).fetchone()
 
             if liked:
-                conn.execute("DELETE FROM likes WHERE user_id = ? AND video_id = ?", (CURRENT_USER_ID, video_id))
+                conn.execute("DELETE FROM likes WHERE user_id = ? AND video_id = ?", (user_id, video_id))
                 conn.execute("UPDATE videos SET like_count = MAX(0, like_count - 1) WHERE id = ?", (video_id,))
-                _record_interest_delta(conn, video["creator_id"], video["hashtags"], -2.0)
+                _record_interest_delta(conn, user_id, video["creator_id"], video["hashtags"], -2.0)
                 is_liked = False
             else:
                 conn.execute(
                     "INSERT INTO likes (user_id, video_id, created_at) VALUES (?, ?, ?)",
-                    (CURRENT_USER_ID, video_id, int(time.time())),
+                    (user_id, video_id, int(time.time())),
                 )
                 conn.execute("UPDATE videos SET like_count = like_count + 1 WHERE id = ?", (video_id,))
-                _record_interest_delta(conn, video["creator_id"], video["hashtags"], 3.0)
+                _record_interest_delta(conn, user_id, video["creator_id"], video["hashtags"], 3.0)
                 is_liked = True
 
             count = conn.execute("SELECT like_count FROM videos WHERE id = ?", (video_id,)).fetchone()["like_count"]
@@ -1993,6 +3141,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_json({"share_count": row["share_count"], "share_url": row["share_url"]})
 
     def handle_get_comments(self, video_id: str) -> None:
+        viewer_id = self.get_session_user_id()
         with get_connection() as conn:
             rows = conn.execute(
                 "SELECT id, video_id, author_name, badge_label, text, created_at FROM comments WHERE video_id = ? ORDER BY created_at DESC",
@@ -2000,20 +3149,23 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             ).fetchall()
             video = conn.execute("SELECT creator_id FROM videos WHERE id = ?", (video_id,)).fetchone()
             unlocked_emojis: list[str] = []
-            if video:
+            if video and viewer_id:
                 plan = conn.execute(
                     """
                     SELECT mp.emojis_json FROM memberships m
                     JOIN membership_plans mp ON mp.id = m.plan_id
                     WHERE m.user_id = ? AND m.creator_id = ? AND m.status = 'active'
                     """,
-                    (CURRENT_USER_ID, video["creator_id"]),
+                    (viewer_id, video["creator_id"]),
                 ).fetchone()
                 if plan:
                     unlocked_emojis = json.loads(plan["emojis_json"])
         self.send_json({"comments": [dict(r) for r in rows], "unlocked_emojis": unlocked_emojis})
 
     def handle_add_comment(self, video_id: str) -> None:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
         body = self.read_json_body()
         text = (body.get("text") or "").strip()
         if not text:
@@ -2023,7 +3175,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         comment_id = f"cmt_{uuid.uuid4().hex[:8]}"
         now = int(time.time())
         with get_connection() as conn:
-            video = conn.execute("SELECT id, creator_id FROM videos WHERE id = ?", (video_id,)).fetchone()
+            video = conn.execute("SELECT id, creator_id, hashtags FROM videos WHERE id = ?", (video_id,)).fetchone()
             if not video:
                 self.send_json({"error": "Video not found"}, HTTPStatus.NOT_FOUND)
                 return
@@ -2034,16 +3186,20 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 JOIN membership_plans mp ON mp.id = m.plan_id
                 WHERE m.user_id = ? AND m.creator_id = ? AND m.status = 'active'
                 """,
-                (CURRENT_USER_ID, video["creator_id"]),
+                (user_id, video["creator_id"]),
             ).fetchone()
-            prem = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (CURRENT_USER_ID,)).fetchone()
+            prem = conn.execute("SELECT active FROM platform_premium WHERE user_id = ?", (user_id,)).fetchone()
             badge_label = mem["badge_label"] if mem else ("⚡ Premium" if (prem and prem["active"]) else "")
+
+            me = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+            author_handle = f"@{me['username']}" if me else "@user"
 
             conn.execute(
                 "INSERT INTO comments (id, video_id, author_name, badge_label, text, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (comment_id, video_id, "@you_demo", badge_label, text, now),
+                (comment_id, video_id, author_handle, badge_label, text, now),
             )
             conn.execute("UPDATE videos SET comment_count = comment_count + 1 WHERE id = ?", (video_id,))
+            _record_interest_delta(conn, user_id, video["creator_id"], video["hashtags"], 4.0, now)
             count = conn.execute("SELECT comment_count FROM videos WHERE id = ?", (video_id,)).fetchone()["comment_count"]
 
         self.send_json(
@@ -2051,7 +3207,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
                 "comment": {
                     "id": comment_id,
                     "video_id": video_id,
-                    "author_name": "@you_demo",
+                    "author_name": author_handle,
                     "badge_label": badge_label,
                     "text": text,
                     "created_at": now,
@@ -2062,7 +3218,10 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         )
 
     def handle_toggle_follow(self, creator_id: str) -> None:
-        if creator_id == CURRENT_USER_ID:
+        user_id = self.require_auth_user()
+        if not user_id:
+            return
+        if creator_id == user_id:
             self.send_json({"error": "Cannot follow yourself"}, HTTPStatus.BAD_REQUEST)
             return
 
@@ -2074,20 +3233,20 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
             following = conn.execute(
                 "SELECT 1 FROM follows WHERE follower_id = ? AND creator_id = ?",
-                (CURRENT_USER_ID, creator_id),
+                (user_id, creator_id),
             ).fetchone()
 
             if following:
                 conn.execute(
                     "DELETE FROM follows WHERE follower_id = ? AND creator_id = ?",
-                    (CURRENT_USER_ID, creator_id),
+                    (user_id, creator_id),
                 )
                 conn.execute("UPDATE users SET follower_count = MAX(0, follower_count - 1) WHERE id = ?", (creator_id,))
                 is_following = False
             else:
                 conn.execute(
                     "INSERT INTO follows (follower_id, creator_id, created_at) VALUES (?, ?, ?)",
-                    (CURRENT_USER_ID, creator_id, int(time.time())),
+                    (user_id, creator_id, int(time.time())),
                 )
                 conn.execute("UPDATE users SET follower_count = follower_count + 1 WHERE id = ?", (creator_id,))
                 is_following = True
@@ -2098,7 +3257,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
 
         self.send_json({"is_following": is_following, "follower_count": count})
 
-    def _fetch_video_row(self, conn: sqlite3.Connection, video_id: str) -> sqlite3.Row:
+    def _fetch_video_row(self, conn: sqlite3.Connection, video_id: str, viewer_id: str = "") -> sqlite3.Row:
         return conn.execute(
             """
             SELECT
@@ -2116,7 +3275,7 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
             JOIN users u ON u.id = v.creator_id
             WHERE v.id = ?
             """,
-            (CURRENT_USER_ID, CURRENT_USER_ID, CURRENT_USER_ID, video_id),
+            (viewer_id, viewer_id, viewer_id, video_id),
         ).fetchone()
 
     def serve_file(self, root: Path, rel_path: str) -> None:
@@ -2140,6 +3299,11 @@ class TikTokRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime_type or "application/octet-stream")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        if target.suffix.lower() in {".html", ".css", ".js", ".json"}:
+            self.send_header("Cache-Control", "no-store")
         if target.name == "sw.js":
             self.send_header("Service-Worker-Allowed", "/")
         self.end_headers()

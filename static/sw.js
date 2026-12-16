@@ -1,4 +1,4 @@
-const CACHE_NAME = "coclip-shell-v1";
+const CACHE_NAME = "coclip-shell-v5";
 const APP_SHELL = [
   "/",
   "/index.html",

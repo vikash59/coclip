@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+coclip.db
+uploads/
+.vercel
+*.zip
